@@ -56,12 +56,29 @@ primera vez que se usa `tsnr.data.cifar`).
     python experiments.py --grid main --workers 2      # tabla principal: super-resolución x4 (117 corridas)
     python experiments.py --grid forward --workers 2   # mosaico y Hadamard (42)
     python experiments.py --grid blur --workers 2      # tabla secundaria: desenfoque con ruido (42)
-    python eval.py                                 # tabla final sobre test, curvas y comparación visual
+    python eval.py                                 # GSNR frente a TSNR sobre test: tablas, curvas e imágenes
+    python eval.py --methods all                   # ... con todos los métodos (B1, B2, B3, T1)
 
-`eval.py` deja en `docs/resultados/` la tabla (`tabla_test.md`: NRMSE, PSNR,
-SSIM y el resto de métricas, media ± desviación entre semillas), las curvas de
-entrenamiento y `comparacion_<conjunto>.png`: el campo original junto a la
-reconstrucción de cada método, con su PSNR y su SSIM. El PSNR y el SSIM toman
+`eval.py` compara por defecto GSNR (`G`) con TSNR (`T2`, la ec. 2 con las tres
+cabezas), más `A⁺y` como referencia sin red; los demás métodos entrenados son
+variantes para aislar qué aporta cada pieza y entran con `--methods all`
+(igual que `experiments.py --methods G T2` entrena solo esos dos). Deja en
+`docs/resultados/`:
+
+- `tabla_test.md`: NRMSE, PSNR, SSIM y el resto de métricas (media ±
+  desviación entre semillas) y la diferencia TSNR − GSNR pareada por semilla;
+- `imagenes_<conjunto>.png`: la imagen de CIFAR-10 y la que se recupera de
+  cada reconstrucción. El campo es `u = rot(ψ) + grad(φ)` con ψ la luminancia
+  y φ la croma de la imagen, así que de un campo reconstruido se despejan otra
+  vez ψ y φ y se enseñan como imagen, con su PSNR y su SSIM. Despejar el
+  potencial pesa más las frecuencias bajas: el error fino del campo se nota
+  menos ahí que en la figura siguiente;
+- `comparacion_<conjunto>.png`: las dos componentes del campo, original y
+  reconstrucciones, con el PSNR y el SSIM del campo;
+- `curvas_<conjunto>.png` y `ejemplos_<conjunto>_*.png` (rotacional y
+  divergencia del campo).
+
+El PSNR y el SSIM toman
 las dos componentes del campo como canales y, como rango, el del campo
 verdadero de cada muestra (max − min), porque un campo no tiene un máximo
 fijo como una imagen en [0, 1]; el SSIM usa la ventana gaussiana estándar de

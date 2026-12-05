@@ -8,6 +8,17 @@ import train as tr
 from conftest import SHARP, blob_fields
 
 
+def test_select_keeps_only_the_chosen_methods():
+    jobs = ex.GRIDS["forward"]()
+    assert ex.select(jobs) == jobs and ex.select(jobs, limit=5) == jobs[:5]
+    pair = ex.select(jobs, ["G", "T2"])                       # solo GSNR y TSNR
+    assert len(pair) == 24 and {m for m, _ in pair} == {"G", "T2"}
+    assert [j for j in jobs if j[0] in ("G", "T2")] == pair  # mismo orden y mismas condiciones
+    assert len(ex.select(ex.GRIDS["blur"](), ["G", "T2"])) == 24 and len(ex.select(jobs, ["G"], 3)) == 3
+    with pytest.raises(ValueError):
+        ex.select(jobs, ["GSNR"])
+
+
 def test_grids_cover_the_forward_models_of_gsnr(tmp_path):
     jobs = {name: grid() for name, grid in ex.GRIDS.items()}
     assert {k: len(v) for k, v in jobs.items()} == {"main": 117, "forward": 42, "blur": 42}

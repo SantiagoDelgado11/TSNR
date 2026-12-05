@@ -55,6 +55,16 @@ class TorusHodge(nn.Module):
         g, h = self._grad_part(u), self._harm_part(u)
         return {"g": g, "c": u - g - h, "h": h}
 
+    def potentials(self, u):
+        """-> (phi, psi) de media cero, con u = d0(phi) + d1T(psi) + Pi_h u.
+
+        phi (en vértices) resuelve d0T d0 phi = d0T u y psi (en caras)
+        d1 d1T psi = d1 u; en el toro los dos laplacianos tienen el símbolo `lam`.
+        """
+        inv = self.inv_lam.to(u.dtype)
+        solve = lambda s: torch.fft.ifft2(torch.fft.fft2(s) * inv).real
+        return solve(d0T(u)), solve(d1(u))
+
     def laplacian(self, u):
         """L_1 u = d0 d0^T u + d1^T d1 u."""
         return d0(d0T(u)) + d1T(d1(u))

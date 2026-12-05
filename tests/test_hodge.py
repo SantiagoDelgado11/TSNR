@@ -86,6 +86,20 @@ def test_dense_reference_is_consistent(shape):
     assert np.abs(P["g"] + P["c"] + P["h"] - np.eye(n)).max() < TOL
 
 
+def test_potentials_rebuild_the_exact_parts(shape, gen):
+    """u = d0(phi) + d1T(psi) + constante  ->  phi y psi, salvo su media."""
+    hodge = TorusHodge(*shape)
+    phi, psi = rand_scalar(gen, *shape), rand_scalar(gen, *shape)
+    u = d0(phi) + d1T(psi) + 0.3
+    p, q = hodge.potentials(u)
+    centre = lambda s: s - s.mean(dim=(-2, -1), keepdim=True)
+    assert (p - centre(phi)).abs().max() < TOL and (q - centre(psi)).abs().max() < TOL
+    assert (d0(p) - hodge.project("g", u)).abs().max() < TOL
+    assert (d1T(q) - hodge.project("c", u)).abs().max() < TOL
+    assert (d0(p) + d1T(q) + hodge.project("h", u) - u).abs().max() < TOL
+    assert hodge.potentials(u.float())[0].dtype == torch.float32
+
+
 def test_float32_runs(gen):
     hodge = TorusHodge(16, 16)
     u = rand_field(gen, 16, 16).float()

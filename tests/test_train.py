@@ -328,7 +328,7 @@ def test_wiener_baseline_for_the_noisy_blur(tmp_path):
     rows = ev.collect(tmp_path / "blur", "val", "cpu", *kinds)
     assert sorted(r["method"] for r in rows) == ["B0", "T2", "W"]
     text = ev.markdown_tables(ev.aggregate(rows), {}, "val")
-    assert "ruido 0.05" in text and "NRMSE rango" in text and "| W | — |" in text
+    assert "ruido 0.05" in text and "NRMSE rango" in text and "| Wiener | — |" in text and "| TSNR | 1 |" in text
     # solo existe para el desenfoque
     assert sorted(r["method"] for r in ev.collect(tmp_path / "sr", "val", "cpu", *kinds)) == ["B0", "T2"]
     with pytest.raises(ValueError):
@@ -519,17 +519,52 @@ def test_report_aggregates_seeds(tmp_path):
     assert diffs["T1 - B2"][0] == pytest.approx(((t1[0] - b2[0]) + (t1[1] - b2[1])) / 2) and diffs["T1 - B2"][2] == 2
     assert "T2 - B1" not in diffs
 
-    _, _, files = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu", fields=fields,
-                                  train_fields={"sol": data["train"]})    # W también sale en la comparación
+    _, _, files, versus = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu", fields=fields,
+                                          train_fields={"sol": data["train"]}, methods=ev.ORDER)
+    assert versus == ""                                    # no hay corridas de GSNR ni de TSNR (T2) que comparar
     text = (tmp_path / "informe" / "tabla_val.md").read_text(encoding="utf-8")
-    assert "(a) solenoidal" in text and "| B2 | 2 |" in text and "T1 - B2" in text and "±" in text
-    assert "| W | — |" in text and "| B0 | — |" in text
+    assert "(a) solenoidal" in text and "| B2 | 2 |" in text and "T1 − B2" in text and "±" in text
+    assert "| Wiener | — |" in text and "| A⁺y | — |" in text
     assert "| NRMSE | PSNR (dB) | SSIM |" in text
     for title in ("# Resumen de NRMSE", "# Resumen de PSNR (dB)", "# Resumen de SSIM"):
         assert title in text
     b0 = methods["B0"]
-    assert f"| B0 | — | {b0['nrmse'][0]:.4f} | {b0['psnr'][0]:.2f} | {b0['ssim'][0]:.4f} |" in text
+    assert f"| A⁺y | — | {b0['nrmse'][0]:.4f} | {b0['psnr'][0]:.2f} | {b0['ssim'][0]:.4f} |" in text
     assert all(f.exists() for f in files)
     # la comparación visual: el original junto a todos los métodos
-    assert {f.name for f in files} >= {"curvas_sol.png", "comparacion_sol.png", "ejemplos_sol_rotacional.png"}
+    assert {f.name for f in files} >= {"curvas_sol.png", "imagenes_sol.png", "comparacion_sol.png",
+                                       "ejemplos_sol_rotacional.png"}
     assert ev.mean_std([1.0]) == (1.0, 0.0)
+
+
+def test_report_compares_gsnr_and_tsnr_by_default(tmp_path):
+    """Por defecto el informe enseña GSNR (G) frente a TSNR (T2) y las referencias sin red."""
+    data = toy(mixed=True)
+    for method in ("B1", "G", "T2"):
+        for seed in (0, 1):
+            tr.fit(config(tmp_path / "runs", method, "data.kind=coupled", f"train.seed={seed}", "train.steps=60",
+                          "train.eval_every=30"), data)
+    fields, train = {"coupled": data["val"]}, {"coupled": data["train"]}
+    table, diffs, files, versus = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu",
+                                                  fields=fields, train_fields=train)
+    (key, methods), = table.items()
+    assert list(methods) == ["B0", "W", "G", "T2"]          # B1 está entrenado, pero no se enseña
+    text = (tmp_path / "informe" / "tabla_val.md").read_text(encoding="utf-8")
+    assert "| GSNR | 2 |" in text and "| TSNR | 2 |" in text and "| B1 |" not in text and "| B2 |" not in text
+    assert list(diffs[key]) == ["T2 - G"] and "TSNR − GSNR" in text and ev.PAIR_TITLE in text
+    # la tabla pareada: TSNR menos GSNR, semilla a semilla, en NRMSE, PSNR y SSIM
+    rows = [r for r in ev.collect(tmp_path / "runs", "val", "cpu", fields, train) if r["method"] in ("G", "T2")]
+    value = lambda m, seed, k: next(r["metrics"][k] for r in rows if (r["method"], r["seed"]) == (m, seed))
+    d = [value("T2", s, "psnr") - value("G", s, "psnr") for s in (0, 1)]
+    mean, std = ev.mean_std(d)
+    assert f"| {mean:+.2f} ± {std:.2f} |" in versus and versus.strip().endswith("| 2 |") and versus in text
+    assert "| NRMSE | PSNR (dB) | SSIM | Semillas |" in versus
+    # figuras: la imagen recuperada (luminancia y croma), el campo, y su rotacional y divergencia
+    assert all(f.exists() for f in files)
+    assert {f.name for f in files} == {"tabla_val.md", "curvas_coupled.png", "imagenes_coupled.png",
+                                       "comparacion_coupled.png", "ejemplos_coupled_rotacional.png",
+                                       "ejemplos_coupled_divergencia.png"}
+    # con todos los métodos vuelven B1 y B2
+    everything, *_ = ev.write_report(tmp_path / "runs", tmp_path / "todo", "val", "cpu", figures=False,
+                                     fields=fields, train_fields=train, methods=ev.ORDER)
+    assert list(next(iter(everything.values()))) == ["B0", "W", "G", "B1", "B2", "T2"]

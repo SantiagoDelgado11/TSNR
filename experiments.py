@@ -26,6 +26,7 @@ Para repetir una rejilla con otro operador o con otra red, `--extra`:
 Uso:
     python experiments.py --grid main --workers 2
     python experiments.py --grid main --dry        # solo lista las corridas
+    python experiments.py --grid forward --methods G T2    # solo GSNR y TSNR
 """
 import argparse
 import subprocess
@@ -90,6 +91,16 @@ def blur_grid():
 GRIDS = {"main": main_grid, "forward": forward_grid, "blur": blur_grid}
 
 
+def select(jobs, methods=None, limit=None):
+    """Corridas de `jobs` de los métodos `methods` (todos si es None), y solo las `limit` primeras."""
+    if methods:
+        unknown = sorted(set(methods) - set(tr.TRAINED))
+        if unknown:
+            raise ValueError(f"métodos desconocidos: {unknown}; opciones: {list(tr.TRAINED)}")
+        jobs = [(m, o) for m, o in jobs if m in methods]
+    return jobs[:limit]
+
+
 def job_config(method, overrides, out):
     return tr.load_config(tr.CONFIGS / f"{method}.yaml", [*overrides, f"out={Path(out).as_posix()}"])
 
@@ -151,8 +162,10 @@ if __name__ == "__main__":
     parser.add_argument("--extra", nargs="*", default=[], metavar="CLAVE=VALOR",
                         help="Sustituciones añadidas a todas las corridas (para pruebas)")
     parser.add_argument("--limit", type=int, default=None, help="Solo las primeras N corridas (para pruebas)")
+    parser.add_argument("--methods", nargs="*", default=None, metavar="MÉTODO",
+                        help="Solo estos métodos, por ejemplo G T2 (GSNR y TSNR); por defecto, todos")
     args = parser.parse_args()
-    jobs = [(m, [*o, *args.extra]) for m, o in GRIDS[args.grid]()][:args.limit]
+    jobs = select([(m, [*o, *args.extra]) for m, o in GRIDS[args.grid]()], args.methods, args.limit)
     if args.dry:
         todo = pending(jobs, args.out)
         for m, o in todo:
