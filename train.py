@@ -19,6 +19,9 @@ corrida quedan:
     curves.png     curvas de entrenamiento
     summary.yaml   resumen; su presencia marca la corrida como terminada
 
+En una terminal se ve una barra de progreso (tqdm) con los pasos; si la salida
+va a un archivo, como en `experiments.py`, solo quedan las líneas de validación.
+
 El conjunto de test no se usa aquí: solo lo lee eval.py.
 
 Uso:
@@ -29,11 +32,13 @@ Uso:
 import argparse
 import copy
 import math
+import sys
 import time
 from pathlib import Path
 
 import torch
 import yaml
+from tqdm import tqdm
 
 from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
@@ -366,6 +371,12 @@ def save_curves(path, history, title):
     plt.close(fig)
 
 
+def say(text):
+    """Imprime una línea sin romper la barra de progreso, y vacía la salida (logs)."""
+    tqdm.write(text)
+    sys.stdout.flush()
+
+
 def fit(cfg, fields=None, resume=False):
     """Entrena `cfg["method"]` y devuelve el historial de validación.
 
@@ -424,6 +435,9 @@ def fit(cfg, fields=None, resume=False):
 
     history, t0, stopped = state["history"], time.time() - state["seconds"], False
     running = torch.as_tensor(state["running"], device=device)
+    # disable=None: la barra solo se dibuja si la salida de errores es una terminal
+    bar = tqdm(total=t["steps"], initial=state["step"], desc=f"{cfg['method']} {cfg['data']['kind']}",
+               unit="paso", dynamic_ncols=True, disable=None)
     for step in range(state["step"] + 1, t["steps"] + 1):
         model.train()
         for group in optimizer.param_groups:
@@ -435,6 +449,7 @@ def fit(cfg, fields=None, resume=False):
         optimizer.step()
         running = running + loss.detach()
         state["n_running"] += 1
+        bar.update()
         if step % t["eval_every"] and step != t["steps"]:
             continue
 
@@ -449,8 +464,9 @@ def fit(cfg, fields=None, resume=False):
             torch.save(model.state_dict(), out / "best.pt")
         else:
             state["bad_evals"] += 1
-        print(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
-              f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}){' *' if improved else ''}", flush=True)
+        say(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
+            f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}){' *' if improved else ''}")
+        bar.set_postfix_str(f"NRMSE val {val['nrmse']:.4f}, mejor {state['best_val']:.4f}")
         state.update(step=step, seconds=time.time() - t0, running=0.0)
         torch.save({"config": cfg, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                     "sampler": sampler.state_dict(), "noise_gen": noise_gen.get_state(), "state": state},
@@ -458,9 +474,10 @@ def fit(cfg, fields=None, resume=False):
         with open(out / "history.yaml", "w", encoding="utf-8") as f:
             yaml.safe_dump(history, f, sort_keys=False)
         if t["patience"] is not None and state["bad_evals"] >= t["patience"]:
-            print(f"parada temprana en el paso {step}: {t['patience']} evaluaciones sin mejorar")
+            say(f"parada temprana en el paso {step}: {t['patience']} evaluaciones sin mejorar")
             stopped = True
             break
+    bar.close()
 
     best = next(h for h in history if h["step"] == state["best_step"])
     summary = {"run": out.name, "method": cfg["method"], "kind": cfg["data"]["kind"],

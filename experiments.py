@@ -35,6 +35,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from tqdm import tqdm
+
 import train as tr
 
 ROOT = Path(__file__).resolve().parent
@@ -115,6 +117,8 @@ def run_grid(jobs, out, workers=4):
     print(f"{len(jobs)} corridas en la rejilla, {len(jobs) - len(todo)} ya terminadas, "
           f"{len(todo)} por hacer con {workers} procesos", flush=True)
     done, failed, lock, t0 = [], [], threading.Lock(), time.time()
+    # una barra por rejilla (cuenta corridas); el detalle de cada corrida va a su log
+    bar = tqdm(total=len(todo), desc="corridas", unit="corrida", dynamic_ncols=True, disable=None)
 
     def work(job):
         name, code = launch(job, out, logs)
@@ -123,11 +127,14 @@ def run_grid(jobs, out, workers=4):
             n = len(done) + len(failed)
             elapsed = time.time() - t0
             eta = elapsed / n * (len(todo) - n)
-            print(f"[{n}/{len(todo)}] {'ok   ' if code == 0 else 'FALLO'} {name} | "
-                  f"{elapsed / 60:.0f} min transcurridos, faltan ~{eta / 60:.0f} min", flush=True)
+            tr.say(f"[{n}/{len(todo)}] {'ok   ' if code == 0 else 'FALLO'} {name} | "
+                   f"{elapsed / 60:.0f} min transcurridos, faltan ~{eta / 60:.0f} min")
+            bar.update()
+            bar.set_postfix_str(f"{len(failed)} fallidas" if failed else "")
 
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(work, todo))
+    bar.close()
     if failed:
         print(f"{len(failed)} corridas fallaron (ver {logs}):\n  " + "\n  ".join(failed), flush=True)
     return failed

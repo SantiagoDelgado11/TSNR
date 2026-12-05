@@ -1,3 +1,5 @@
+import io
+
 import pytest
 import torch
 import yaml
@@ -394,6 +396,41 @@ def test_resume_skips_finished_runs_and_checks_the_config(tmp_path, capsys, monk
     assert "ya terminada" in capsys.readouterr().out
     with pytest.raises(ValueError):                       # misma carpeta, otra configuración
         tr.fit(config(tmp_path, "B1", "train.lr=0.5"), toy(), resume=True)
+
+
+def test_progress_bar_counts_steps_and_resumes_where_it_stopped(tmp_path, monkeypatch, capsys):
+    # sin terminal (aquí, o con la salida en un log) no hay barra: solo las líneas de validación
+    tr.fit(config(tmp_path / "plain", "B1"), toy())
+    plain = capsys.readouterr()
+    assert "paso 60/120" in plain.out and "paso 120/120" in plain.out and "120/120 [" not in plain.err
+
+    bars, original = [], tr.evaluate
+
+    class Bar(tr.tqdm):                                   # la misma barra, forzada a dibujarse en memoria
+        def __init__(self, *args, **kwargs):
+            self.text = io.StringIO()
+            super().__init__(*args, **{**kwargs, "disable": False, "file": self.text})
+            bars.append(self)
+
+    def interrupted(*a, **k):
+        if len(bars) == 1 and bars[0].n == 120:
+            raise KeyboardInterrupt
+        return original(*a, **k)
+
+    monkeypatch.setattr(tr, "tqdm", Bar)
+    monkeypatch.setattr(tr, "evaluate", interrupted)
+    cfg = config(tmp_path / "bar", "T2", "train.steps=180")
+    with pytest.raises(KeyboardInterrupt):
+        tr.fit(cfg, toy())
+    history = tr.fit(cfg, toy(), resume=True)
+    first, second = bars
+    assert (first.total, first.initial, first.n) == (180, 0, 120)
+    assert (second.total, second.initial, second.n) == (180, 60, 180)       # sigue desde el punto de control
+    assert "180/180" in second.text.getvalue() and "T2 sol" in second.text.getvalue()
+    best = min(h["val_nrmse"] for h in history)
+    assert second.postfix == f"NRMSE val {history[-1]['val_nrmse']:.4f}, mejor {best:.4f}"
+    out = capsys.readouterr().out
+    assert "paso 180/180" in out and "se reanuda desde el paso 60" in out   # las líneas siguen saliendo
 
 
 def test_without_resume_starts_from_scratch(tmp_path):

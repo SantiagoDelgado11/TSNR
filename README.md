@@ -28,8 +28,9 @@ se instala sin tocar las dependencias:
 
     pip install -e . --no-deps
 
-Probado con Python 3.14, torch 2.11 (cu128), numpy 2.4, pyyaml 6.0,
-matplotlib 3.11 y pytest 9.2.
+Además de PyTorch hacen falta `numpy`, `pyyaml`, `matplotlib` y `tqdm` (la
+barra de progreso), y `pytest` para los tests. Probado con Python 3.14, torch
+2.11 (cu128), numpy 2.4, pyyaml 6.0, matplotlib 3.11, tqdm 4.70 y pytest 9.2.
 
 ## Tests
 
@@ -58,6 +59,9 @@ primera vez que se usa `tsnr.data.cifar`).
     python eval.py                                 # tabla final sobre test, curvas y ejemplos
 
 Las rejillas son reanudables: se puede repetir el comando hasta completarlas.
+`train.py` enseña una barra con los pasos y la última validación;
+`experiments.py`, una barra que cuenta corridas terminadas (el detalle de cada
+una queda en `results/logs/`).
 Para repetir una con el operador y la red anteriores (espacio k, relleno
 periódico): `--extra operator.type=kspace model.padding=circular model.input=pinv
 model.base_channel=32`.
