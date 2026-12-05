@@ -1,0 +1,55 @@
+"""U-Net predictora de GSNR (`UNetLeon`), con relleno periódico para el toro.
+
+Portada de `other_models.py` de https://github.com/yromariogh/GSNR, que a su vez
+la adapta de https://github.com/usuyama/pytorch-unet. La arquitectura y los
+nombres de las capas son los mismos; el único cambio es `padding_mode`:
+
+  "circular" (por defecto): las convoluciones envuelven el borde, coherente
+             con un campo definido en el toro.
+  "zeros":   reproduce la red original de GSNR.
+
+El lado de la entrada debe ser múltiplo de 8 (tres reducciones a la mitad).
+"""
+import torch
+from torch import nn
+
+
+def double_conv(in_channels, out_channels, padding_mode="circular"):
+    return nn.Sequential(
+        nn.Conv2d(in_channels, out_channels, 3, padding=1, padding_mode=padding_mode),
+        nn.ReLU(inplace=True),
+        nn.Conv2d(out_channels, out_channels, 3, padding=1, padding_mode=padding_mode),
+        nn.ReLU(inplace=True),
+    )
+
+
+class UNetLeon(nn.Module):
+    def __init__(self, n_channels=2, base_channel=64, padding_mode="circular"):
+        super().__init__()
+        c, pm = base_channel, padding_mode
+        self.dconv_down1 = double_conv(n_channels, c, pm)
+        self.dconv_down2 = double_conv(c, c * 2, pm)
+        self.dconv_down3 = double_conv(c * 2, c * 4, pm)
+        self.dconv_down4 = double_conv(c * 4, c * 8, pm)
+
+        self.maxpool = nn.MaxPool2d(2)
+        self.upsample = nn.Upsample(scale_factor=2, mode="nearest")
+
+        self.dconv_up3 = double_conv(c * 12, c * 4, pm)
+        self.dconv_up2 = double_conv(c * 6, c * 2, pm)
+        self.dconv_up1 = double_conv(c * 3, c, pm)
+
+        self.conv_last = nn.Conv2d(c, n_channels, 1)
+
+    def forward(self, x):
+        if x.shape[-2] % 8 or x.shape[-1] % 8:
+            raise ValueError(f"el tamaño {tuple(x.shape[-2:])} no es múltiplo de 8")
+        conv1 = self.dconv_down1(x)
+        conv2 = self.dconv_down2(self.maxpool(conv1))
+        conv3 = self.dconv_down3(self.maxpool(conv2))
+        x = self.dconv_down4(self.maxpool(conv3))
+
+        x = self.dconv_up3(torch.cat([self.upsample(x), conv3], dim=1))
+        x = self.dconv_up2(torch.cat([self.upsample(x), conv2], dim=1))
+        x = self.dconv_up1(torch.cat([self.upsample(x), conv1], dim=1))
+        return self.conv_last(x)

@@ -1,0 +1,16 @@
+[project]
+name = "tsnr"
+version = "0.1.0"
+description = "Topological Spaces for Null-Space Representation: prueba de concepto"
+requires-python = ">=3.11"
+dependencies = ["torch>=2.0", "numpy", "pyyaml", "matplotlib"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["tsnr*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
