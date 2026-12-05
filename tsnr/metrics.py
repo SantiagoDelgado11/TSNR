@@ -1,6 +1,6 @@
 """Métricas de reconstrucción, por muestra.
 
-Todas son cocientes de normas euclídeas sobre el campo (B, 2, H, W):
+Cocientes de normas euclídeas sobre el campo (B, 2, H, W); en todas, menos es mejor:
 
     nrmse        |x_hat - x| / |x|                    error total
     nrmse_null   |P_N (x_hat - x)| / |P_N x|          error solo en el espacio nulo
@@ -16,14 +16,27 @@ Todas son cocientes de normas euclídeas sobre el campo (B, 2, H, W):
 Los errores por componente se normalizan con |x| y no con |Pi_j x| porque hay
 componentes nulas en los datos (la gradiente en el conjunto solenoidal, la
 armónica en todos).
+
+Y las dos métricas habituales de imagen, con las dos componentes del campo
+como canales; en estas, más es mejor:
+
+    psnr         10 log10(R^2 / MSE), en dB           MSE sobre las 2 H W entradas
+    ssim         SSIM de Wang et al. (2004)           media sobre componentes y ventanas
+
+Un campo no tiene un máximo fijo como una imagen en [0, 1], así que el rango
+R es el del campo verdadero de cada muestra: max - min sobre sus dos
+componentes. El SSIM usa la ventana gaussiana estándar (11 x 11, sigma 1.5,
+K1 = 0.01, K2 = 0.03, solo ventanas completas), con ese mismo R.
 """
 import torch
+import torch.nn.functional as F
 
 from tsnr.complex.grid import d0T
 
 EPS = 1e-12
 NAMES = ("nrmse", "nrmse_null", "nrmse_range", "err_g", "err_c", "err_h",
-         "grad_ratio", "div", "div_err", "residual")
+         "grad_ratio", "div", "div_err", "residual", "psnr", "ssim")
+SSIM_WINDOW, SSIM_SIGMA, SSIM_K = 11, 1.5, (0.01, 0.03)
 
 
 def norm(u):
@@ -33,6 +46,44 @@ def norm(u):
 
 def _ratio(num, den):
     return num / den.clamp_min(EPS)
+
+
+def data_range(x):
+    """Rango del campo verdadero por muestra (B,): max - min sobre las dos componentes."""
+    flat = x.reshape(x.shape[0], -1)
+    return (flat.max(1).values - flat.min(1).values).clamp_min(EPS)
+
+
+def psnr(x_hat, x):
+    """PSNR por muestra (B,), en dB: 10 log10(R^2 / MSE) con R = `data_range(x)`.
+
+    Con una reconstrucción exacta el MSE se acota por abajo y el valor satura (no es infinito).
+    """
+    mse = (x_hat - x).reshape(x.shape[0], -1).pow(2).mean(1)
+    return 10 * torch.log10(data_range(x) ** 2 / mse.clamp_min(EPS ** 2))
+
+
+def _gaussian(size, sigma, like):
+    g = torch.arange(size, dtype=like.dtype, device=like.device) - (size - 1) / 2
+    g = torch.exp(-g ** 2 / (2 * sigma ** 2))
+    return g / g.sum()
+
+
+def ssim(x_hat, x, window=SSIM_WINDOW, sigma=SSIM_SIGMA):
+    """SSIM por muestra (B,): media sobre las componentes y sobre las ventanas completas.
+
+    Ventana gaussiana de `window` x `window` (recortada al lado del campo si no cabe).
+    """
+    B, C, H, W = x.shape
+    gh, gw = _gaussian(min(window, H), sigma, x), _gaussian(min(window, W), sigma, x)
+    kernel = (gh[:, None] * gw[None, :]).expand(C, 1, -1, -1)
+    mean = lambda u: F.conv2d(u, kernel, groups=C)
+    R = data_range(x)[:, None, None, None]
+    c1, c2 = (SSIM_K[0] * R) ** 2, (SSIM_K[1] * R) ** 2
+    ma, mb = mean(x_hat), mean(x)
+    va, vb, cov = mean(x_hat * x_hat) - ma * ma, mean(x * x) - mb * mb, mean(x_hat * x) - ma * mb
+    s = (2 * ma * mb + c1) * (2 * cov + c2) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+    return s.reshape(B, -1).mean(1)
 
 
 @torch.no_grad()
@@ -52,6 +103,8 @@ def field_metrics(op, hodge, x_hat, x, y):
         "div": _ratio(norm(d0T(x_hat)), norm(x_hat)),
         "div_err": _ratio(norm(d0T(e)), nx),
         "residual": _ratio(norm(op(x_hat) - y), norm(y)),
+        "psnr": psnr(x_hat, x),
+        "ssim": ssim(x_hat, x),
     }
 
 

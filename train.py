@@ -465,7 +465,8 @@ def fit(cfg, fields=None, resume=False):
         else:
             state["bad_evals"] += 1
         say(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
-            f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}){' *' if improved else ''}")
+            f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}) | PSNR {val['psnr']:.2f} dB | "
+            f"SSIM {val['ssim']:.4f}{' *' if improved else ''}")
         bar.set_postfix_str(f"NRMSE val {val['nrmse']:.4f}, mejor {state['best_val']:.4f}")
         state.update(step=step, seconds=time.time() - t0, running=0.0)
         torch.save({"config": cfg, "model": model.state_dict(), "optimizer": optimizer.state_dict(),

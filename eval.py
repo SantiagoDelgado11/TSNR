@@ -7,6 +7,11 @@ el desenfoque se añade W, el filtro de Wiener con el espectro del conjunto de
 entrenamiento: la línea base lineal, sin red. Las semillas se resumen como
 media ± desviación típica (muestral).
 
+Salidas en la carpeta del informe: la tabla (`tabla_<split>.md`, con NRMSE,
+PSNR, SSIM y el resto de métricas, y `.yaml` con los valores por corrida), las
+curvas de entrenamiento y la comparación visual del original con cada método
+(`comparacion_<conjunto>.png`; ver `plot_examples`).
+
 Uso:
     python eval.py                                   # tabla sobre test en docs/resultados/
     python eval.py --split val --report results/val  # lo mismo sobre validación
@@ -21,7 +26,7 @@ import torch
 import yaml
 
 from tsnr.complex.grid import d0T, d1
-from tsnr.metrics import NAMES, count_parameters
+from tsnr.metrics import NAMES, count_parameters, psnr, ssim
 from tsnr.models.heads import WEIGHTS_FROM, reconstruct
 from tsnr.spectral.wiener import WienerFilter, cross_spectrum
 
@@ -30,10 +35,12 @@ from train import (ROOT, build_net, build_operator, evaluate, input_matters, loa
 
 ORDER = ("B0", "W", "B1", "B2", "B3", "T1", "T2", "G")
 FIXED = ("B0", "W")       # sin entrenamiento: una fila por conjunto y condición de medida
-SHOWN = ("nrmse", "nrmse_null", "err_g", "err_c", "err_h", "grad_ratio", "div", "residual")
+SHOWN = ("nrmse", "psnr", "ssim", "nrmse_null", "err_g", "err_c", "err_h", "grad_ratio", "div", "residual")
+SUMMARIES = ("nrmse", "psnr", "ssim")    # una tabla compacta por cada una
+DIGITS = {"psnr": 2}                     # decimales (4 en las demás)
 HEADERS = {"nrmse": "NRMSE", "nrmse_null": "NRMSE nulo", "nrmse_range": "NRMSE rango", "err_g": "err g",
            "err_c": "err c", "err_h": "err h", "grad_ratio": "|Πg x̂|/|x̂|", "div": "div", "div_err": "err div",
-           "residual": "residuo"}
+           "residual": "residuo", "psnr": "PSNR (dB)", "ssim": "SSIM"}
 KIND_LABELS = {"sol": "(a) solenoidal", "coupled": "(b) mixto acoplado", "indep": "(c) mixto independiente"}
 PAIRS = (("T1", "B2"), ("T1", "B3"), ("T2", "B1"), ("T2", "T1"), ("G", "B1"))
 
@@ -122,8 +129,10 @@ def collect(out, split="test", device="cuda", fields=None, train_fields=None):
 
     -> lista de filas {method, kind, condition, n_train, seed, run, metrics}.
     Los resultados se guardan en `metrics_<split>.yaml` dentro de cada corrida y
-    se reutilizan. `fields` y `train_fields`: dicts opcionales {kind: tensor}
-    para no leer CIFAR-10 (los de entrenamiento solo los usa W).
+    se reutilizan, salvo que les falte alguna métrica de `NAMES` (guardados con
+    una versión anterior): entonces se vuelven a calcular. `fields` y
+    `train_fields`: dicts opcionales {kind: tensor} para no leer CIFAR-10 (los
+    de entrenamiento solo los usa W).
     """
     device = pick_device(device)
     cache, train_cache, rows, fixed_done = dict(fields or {}), dict(train_fields or {}), [], set()
@@ -132,11 +141,13 @@ def collect(out, split="test", device="cuda", fields=None, train_fields=None):
         with open(run / "summary.yaml", encoding="utf-8") as f:
             summary = yaml.safe_load(f)
         kind, cond = cfg["data"]["kind"], condition(cfg)
-        stored = run / f"metrics_{split}.yaml"
+        stored, metrics = run / f"metrics_{split}.yaml", None
         if stored.exists():
             with open(stored, encoding="utf-8") as f:
                 metrics = yaml.safe_load(f)
-        else:
+            if not all(set(NAMES) <= set(m) for m in metrics.values()):
+                metrics = None
+        if metrics is None:
             if kind not in cache:
                 cache[kind] = load_fields(cfg, split, device)
             methods = [cfg["method"]] + [m for m, src in WEIGHTS_FROM.items() if src == cfg["method"]] + ["B0"]
@@ -226,6 +237,12 @@ def _pm(ms, digits=4):
     return f"{mean:.{digits}f} ± {std:.{digits}f}"
 
 
+def _cell(entry, metric, fixed):
+    """Celda de la tabla: media ± desviación, o solo el valor en los métodos sin entrenamiento."""
+    digits = DIGITS.get(metric, 4)
+    return f"{entry[metric][0]:.{digits}f}" if fixed else _pm(entry[metric], digits)
+
+
 def _sorted_keys(table):
     kinds = list(KIND_LABELS)
     return sorted(table, key=lambda k: (kinds.index(k[0]), k[1], k[2]))
@@ -235,7 +252,9 @@ def markdown_tables(table, diffs, split, columns=SHOWN):
     """Tabla completa en Markdown: una sección por conjunto, operador y tamaño."""
     lines = [f"# Resultados sobre {split}", "",
              "Media ± desviación típica entre semillas de entrenamiento. Las métricas se definen en "
-             "`tsnr/metrics.py`; en todas, menos es mejor. B0 es `A^+ y` y W (solo con el desenfoque) el "
+             "`tsnr/metrics.py`; en todas menos es mejor, salvo en PSNR y SSIM, donde más es mejor. "
+             "El PSNR y el SSIM toman las dos componentes del campo como canales y, como rango, el del "
+             "campo verdadero de cada muestra (max - min). B0 es `A^+ y` y W (solo con el desenfoque) el "
              "filtro de Wiener con el espectro del entrenamiento: ninguno de los dos tiene red.", ""]
     for key in _sorted_keys(table):
         kind, cond, n = key
@@ -249,7 +268,7 @@ def markdown_tables(table, diffs, split, columns=SHOWN):
         for method, e in table[key].items():
             step = f"{e['best_step'][0]:.0f}" if "best_step" in e else "—"
             lines.append(f"| {method} | {e['n'] if method not in FIXED else '—'} | "
-                         + " | ".join(_pm(e[c]) if method not in FIXED else f"{e[c][0]:.4f}" for c in cols)
+                         + " | ".join(_cell(e, c, method in FIXED) for c in cols)
                          + f" | {step} | {e['n_params'][0]:.0f} |")
         if diffs.get(key):
             lines += ["", "Diferencias pareadas de NRMSE por semilla (negativo = gana el primero): "
@@ -259,7 +278,7 @@ def markdown_tables(table, diffs, split, columns=SHOWN):
 
 
 def summary_table(table, metric="nrmse"):
-    """Tabla compacta: NRMSE por método (filas) y tamaño de entrenamiento (columnas)."""
+    """Tabla compacta: `metric` por método (filas) y tamaño de entrenamiento (columnas)."""
     lines = []
     by_block = defaultdict(dict)
     for (kind, cond, n), methods in table.items():
@@ -274,7 +293,7 @@ def summary_table(table, metric="nrmse"):
             cells = []
             for n in sizes:
                 e = by_block[(kind, cond)][n].get(m)
-                cells.append("—" if e is None else (f"{e[metric][0]:.4f}" if m in FIXED else _pm(e[metric])))
+                cells.append("—" if e is None else _cell(e, metric, m in FIXED))
             lines.append(f"| {m} | " + " | ".join(cells) + " |")
         lines.append("")
     return "\n".join(lines)
@@ -328,51 +347,93 @@ def plot_curves(out, report, split_note="validación"):
     return paths
 
 
+def _clean(ax):
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+
 @torch.no_grad()
-def plot_examples(out, report, split="test", device="cuda", count=4, fields=None):
-    """Ejemplos por conjunto y condición de medida: verdad, B0, B1, TSNR y error
-    (rotacional y divergencia). Usa las corridas con todas las muestras de
-    entrenamiento y semilla 0, con el ruido de medida de cada condición."""
+def plot_examples(out, report, split="test", device="cuda", count=3, fields=None, train_fields=None):
+    """Comparación visual, por conjunto y condición de medida: el campo original
+    junto a la reconstrucción de cada método (B0, W con el desenfoque, cada
+    método entrenado y B2 con los pesos de B1).
+
+        comparacion_<conjunto>.png            las dos componentes del campo, con el
+                                              PSNR y el SSIM de cada reconstrucción
+        ejemplos_<conjunto>_rotacional.png    lo mismo, visto por su rotacional
+        ejemplos_<conjunto>_divergencia.png   ... y por su divergencia (conjuntos mixtos)
+
+    Usa las corridas con todas las muestras de entrenamiento y semilla 0, los
+    primeros `count` campos de `split` y el ruido de medida de cada condición.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     device = pick_device(device)
-    chosen, labels = {}, {}
+    chosen, labels = defaultdict(dict), {}
     for run in sorted(p for p in Path(out).iterdir() if (p / "summary.yaml").exists()):
         cfg = read_run_config(run)
-        o, d, t = cfg["operator"], cfg["data"], cfg["train"]
-        if (d["n_train"], t["seed"]) == (None, 0):
-            chosen[(d["kind"], condition_slug(cfg), cfg["method"])] = run
+        if (cfg["data"]["n_train"], cfg["train"]["seed"]) == (None, 0):
+            chosen[(cfg["data"]["kind"], condition_slug(cfg))][cfg["method"]] = run
             labels[condition_slug(cfg)] = condition(cfg)
     paths = []
     for kind in KIND_LABELS:
-        tsnr = "T1" if kind == "sol" else "T2"
         for slug in sorted(labels):
-            if (kind, slug, "B1") not in chosen or (kind, slug, tsnr) not in chosen:
+            runs = chosen.get((kind, slug))
+            if not runs:
                 continue
-            cfg, b1, op, hodge = load_run(chosen[(kind, slug, "B1")], device)
-            _, tn, _, _ = load_run(chosen[(kind, slug, tsnr)], device)
+            cfg, _, op, _ = load_run(next(iter(runs.values())), device)
             x = (load_fields(cfg, split, device) if fields is None else fields[kind].to(device))[:count]
             y = measure(op, x, cfg["operator"]["noise_std"], torch.Generator(device=x.device).manual_seed(0))
-            recs = {"verdad": x, "B0": op.pinv(y), "B1": reconstruct("B1", b1, op, y),
-                    tsnr: reconstruct(tsnr, tn, op, y)}
-            recs[f"error de {tsnr}"] = recs[tsnr] - x
-            views = [("rotacional", d1)] + ([("divergencia", lambda u: -d0T(u))] if kind != "sol" else [])
+            recs = {"original": x, "B0": op.pinv(y)}
+            if cfg["operator"]["type"] == "blur":
+                recs["W"] = wiener_filter(cfg, op, device, (train_fields or {}).get(kind))(y)
+            for method in ORDER:
+                source = WEIGHTS_FROM.get(method, method)
+                if method not in FIXED and source in runs:
+                    _, model, op_m, _ = load_run(runs[source], device)
+                    recs[method] = reconstruct(method, model, op_m, y)
             tag = "" if len(labels) == 1 else f"_{slug}"
+            note = f"{labels[slug]}\n({split}, todas las muestras de entrenamiento, semilla 0)"
+            n, width = len(x), 1.75 * len(recs)
+
+            # las dos componentes del campo, con PSNR y SSIM de cada reconstrucción
+            fig, axs = plt.subplots(2 * n, len(recs), figsize=(width, 3.9 * n + 0.8), squeeze=False)
+            for j, (label, u) in enumerate(recs.items()):
+                quality = None if label == "original" else (psnr(u, x), ssim(u, x))
+                for i in range(n):
+                    lim = float(x[i].abs().max()) or 1.0
+                    for c in range(2):
+                        ax = axs[2 * i + c, j]
+                        ax.imshow(u[i, c].cpu().numpy(), cmap="RdBu_r", vmin=-lim, vmax=lim)
+                        _clean(ax)
+                        if j == 0:
+                            ax.set_ylabel(f"campo {i + 1} · {'u_x' if c == 0 else 'u_y'}", fontsize=8)
+                    head = (f"{label}\n" if quality is None else
+                            f"{label}\n{float(quality[0][i]):.2f} dB · SSIM {float(quality[1][i]):.3f}")
+                    axs[2 * i, j].set_title(head, fontsize=8)
+            fig.suptitle(f"{KIND_LABELS[kind]}: original y reconstrucciones · {note}", fontsize=10)
+            fig.tight_layout()
+            path = Path(report) / f"comparacion_{kind}{tag}.png"
+            fig.savefig(path, dpi=130)
+            plt.close(fig)
+            paths.append(path)
+
+            views = [("rotacional", d1)] + ([("divergencia", lambda u: -d0T(u))] if kind != "sol" else [])
             for name, fn in views:
-                fig, axs = plt.subplots(count, len(recs), figsize=(2.3 * len(recs), 2.4 * count), squeeze=False)
-                for i in range(count):
+                fig, axs = plt.subplots(n, len(recs), figsize=(width, 1.95 * n + 0.8), squeeze=False)
+                for i in range(n):
                     lim = float(fn(x[i:i + 1]).abs().max()) or 1.0
                     for j, (label, u) in enumerate(recs.items()):
                         axs[i, j].imshow(fn(u[i:i + 1])[0].cpu().numpy(), cmap="RdBu_r", vmin=-lim, vmax=lim)
-                        axs[i, j].set_axis_off()
+                        _clean(axs[i, j])
                         if i == 0:
-                            axs[i, j].set_title(label, fontsize=10)
-                fig.suptitle(f"{KIND_LABELS[kind]}: {name} · {labels[slug]}\n"
-                             f"({split}, todas las muestras, semilla 0)", fontsize=10)
+                            axs[i, j].set_title(label, fontsize=9)
+                    axs[i, 0].set_ylabel(f"campo {i + 1}", fontsize=8)
+                fig.suptitle(f"{KIND_LABELS[kind]}: {name} · {note}", fontsize=10)
                 fig.tight_layout()
                 path = Path(report) / f"ejemplos_{kind}_{name}{tag}.png"
-                fig.savefig(path, dpi=120)
+                fig.savefig(path, dpi=130)
                 plt.close(fig)
                 paths.append(path)
     return paths
@@ -385,11 +446,13 @@ def write_report(out, report, split="test", device="cuda", figures=True, name="t
     report.mkdir(parents=True, exist_ok=True)
     rows = collect(out, split, device, fields, train_fields)
     table, diffs = aggregate(rows), paired_differences(rows)
-    text = markdown_tables(table, diffs, split) + "\n# Resumen de NRMSE\n\n" + summary_table(table)
+    text = markdown_tables(table, diffs, split) + "".join(
+        f"\n# Resumen de {HEADERS[m]}\n\n{summary_table(table, m)}" for m in SUMMARIES)
     (report / f"{name}_{split}.md").write_text(text, encoding="utf-8", newline="\n")
     with open(report / f"{name}_{split}.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(rows, f, sort_keys=False, allow_unicode=True)
-    paths = plot_curves(out, report) + plot_examples(out, report, split, device, fields=fields) if figures else []
+    paths = (plot_curves(out, report) + plot_examples(out, report, split, device, fields=fields,
+                                                     train_fields=train_fields)) if figures else []
     return table, diffs, [report / f"{name}_{split}.md", *paths]
 
 
@@ -415,5 +478,7 @@ if __name__ == "__main__":
         print(format_row(args.method or Path(args.run).name.split("_")[0], m))
     else:
         table, _, files = write_report(args.out, args.report, args.split, args.device, not args.no_figures, args.name)
-        print(summary_table(table))
+        for m in SUMMARIES:
+            better = "menos es mejor" if m == "nrmse" else "más es mejor"
+            print(f"===== {HEADERS[m]} ({better}) =====\n\n{summary_table(table, m)}")
         print("archivos:\n  " + "\n  ".join(str(f) for f in files))

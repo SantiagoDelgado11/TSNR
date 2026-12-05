@@ -116,6 +116,8 @@ def run_grid(jobs, out, workers=4):
     todo = pending(jobs, out)
     print(f"{len(jobs)} corridas en la rejilla, {len(jobs) - len(todo)} ya terminadas, "
           f"{len(todo)} por hacer con {workers} procesos", flush=True)
+    if not todo:
+        return []
     done, failed, lock, t0 = [], [], threading.Lock(), time.time()
     # una barra por rejilla (cuenta corridas); el detalle de cada corrida va a su log
     bar = tqdm(total=len(todo), desc="corridas", unit="corrida", dynamic_ncols=True, disable=None)

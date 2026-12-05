@@ -486,6 +486,14 @@ def test_report_aggregates_seeds(tmp_path):
     assert sorted(r["method"] for r in rows) == ["B0"] + ["B1"] * 2 + ["B2"] * 2 + ["T1"] * 2 + ["W"]
     assert all((p / "metrics_val.yaml").exists() for p in (tmp_path / "runs").iterdir())
     assert ev.collect(tmp_path / "runs", "val", "cpu", fields) == rows          # reutiliza lo guardado
+    # ... salvo que a lo guardado le falte una métrica (corridas evaluadas antes de añadir PSNR y SSIM)
+    old = next((tmp_path / "runs").iterdir()) / "metrics_val.yaml"
+    stale = yaml.safe_load(old.read_text(encoding="utf-8"))
+    for m in stale.values():
+        del m["psnr"], m["ssim"]
+    old.write_text(yaml.safe_dump(stale), encoding="utf-8")
+    assert ev.collect(tmp_path / "runs", "val", "cpu", fields, {"sol": data["train"]}) == rows
+    assert all(set(NAMES) <= set(m) for m in yaml.safe_load(old.read_text(encoding="utf-8")).values())
 
     table = ev.aggregate(rows)
     (key, methods), = table.items()
@@ -494,6 +502,10 @@ def test_report_aggregates_seeds(tmp_path):
     # sin ruido el desenfoque no esconde nada: el filtro inverso gana a todo lo demás
     assert methods["W"]["nrmse"][0] < 0.1 * methods["B0"]["nrmse"][0]
     assert methods["W"]["nrmse"][0] < min(methods[m]["nrmse"][0] for m in ("B1", "B2", "T1"))
+    # PSNR y SSIM ordenan igual: más es mejor
+    for k in ("psnr", "ssim"):
+        assert methods["W"][k][0] > max(methods[m][k][0] for m in ("B0", "B1", "B2", "T1"))
+    assert methods["W"]["ssim"][0] > 0.99 and 0 < methods["B0"]["ssim"][0] < 1
     b1 = [r["metrics"]["nrmse"] for r in rows if r["method"] == "B1"]
     mean, std = methods["B1"]["nrmse"]
     assert methods["B1"]["n"] == 2 and methods["B1"]["seeds"] == [0, 1]
@@ -507,9 +519,17 @@ def test_report_aggregates_seeds(tmp_path):
     assert diffs["T1 - B2"][0] == pytest.approx(((t1[0] - b2[0]) + (t1[1] - b2[1])) / 2) and diffs["T1 - B2"][2] == 2
     assert "T2 - B1" not in diffs
 
-    _, _, files = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu", fields=fields)
+    _, _, files = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu", fields=fields,
+                                  train_fields={"sol": data["train"]})    # W también sale en la comparación
     text = (tmp_path / "informe" / "tabla_val.md").read_text(encoding="utf-8")
     assert "(a) solenoidal" in text and "| B2 | 2 |" in text and "T1 - B2" in text and "±" in text
     assert "| W | — |" in text and "| B0 | — |" in text
-    assert all(f.exists() for f in files) and {f.name for f in files} >= {"curvas_sol.png", "ejemplos_sol_rotacional.png"}
+    assert "| NRMSE | PSNR (dB) | SSIM |" in text
+    for title in ("# Resumen de NRMSE", "# Resumen de PSNR (dB)", "# Resumen de SSIM"):
+        assert title in text
+    b0 = methods["B0"]
+    assert f"| B0 | — | {b0['nrmse'][0]:.4f} | {b0['psnr'][0]:.2f} | {b0['ssim'][0]:.4f} |" in text
+    assert all(f.exists() for f in files)
+    # la comparación visual: el original junto a todos los métodos
+    assert {f.name for f in files} >= {"curvas_sol.png", "comparacion_sol.png", "ejemplos_sol_rotacional.png"}
     assert ev.mean_std([1.0]) == (1.0, 0.0)

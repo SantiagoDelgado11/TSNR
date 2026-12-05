@@ -56,7 +56,16 @@ primera vez que se usa `tsnr.data.cifar`).
     python experiments.py --grid main --workers 2      # tabla principal: super-resolución x4 (117 corridas)
     python experiments.py --grid forward --workers 2   # mosaico y Hadamard (42)
     python experiments.py --grid blur --workers 2      # tabla secundaria: desenfoque con ruido (42)
-    python eval.py                                 # tabla final sobre test, curvas y ejemplos
+    python eval.py                                 # tabla final sobre test, curvas y comparación visual
+
+`eval.py` deja en `docs/resultados/` la tabla (`tabla_test.md`: NRMSE, PSNR,
+SSIM y el resto de métricas, media ± desviación entre semillas), las curvas de
+entrenamiento y `comparacion_<conjunto>.png`: el campo original junto a la
+reconstrucción de cada método, con su PSNR y su SSIM. El PSNR y el SSIM toman
+las dos componentes del campo como canales y, como rango, el del campo
+verdadero de cada muestra (max − min), porque un campo no tiene un máximo
+fijo como una imagen en [0, 1]; el SSIM usa la ventana gaussiana estándar de
+11 × 11 sobre ventanas completas (definiciones en `tsnr/metrics.py`).
 
 Las rejillas son reanudables: se puede repetir el comando hasta completarlas.
 `train.py` enseña una barra con los pasos y la última validación;
