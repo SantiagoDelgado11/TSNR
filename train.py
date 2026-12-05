@@ -1,7 +1,12 @@
 """Entrena un método de la comparación TSNR (B1, B3, T1, T2 o G).
 
-    y = A x (+ ruido),   x_hat = modelo(y),   pérdida por componente de Hodge
+    y = A x + w,   x_hat = modelo(y),   pérdida por componente de Hodge
     en el espacio nulo (o el error en los modos de S para la línea base GSNR)
+
+El modelo directo y la red son los de GSNR: A es uno de sus operadores de
+medida (por defecto la super-resolución x4), el ruido w va en las medidas, y
+la red es su `UNetLeon` (C = 64) sobre x0 = A^T y. La
+reconstrucción es la de TSNR: x_hat = A^+ y + sum_j P_N Pi_j G_j(x0).
 
 Presupuesto por pasos (no por épocas), Adam con scheduler de coseno, y cada
 `eval_every` pasos una evaluación sobre validación. En la carpeta de la
@@ -34,12 +39,21 @@ from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.losses import CoefficientLoss, HodgeNullLoss, SmoothReg, TotalLoss
 from tsnr.metrics import MetricMeter, count_parameters, field_metrics
-from tsnr.models.heads import TRAINED, build_model, reconstruct
+from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
+from tsnr.operators.blur import GaussianBlur
+from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
+from tsnr.operators.sampling import PointSampling, mosaic_mask, random_edge_mask
+from tsnr.operators.superres import Downsampling
+from tsnr.spectral.graphmodes import BOUNDARIES, GraphNullModes
 from tsnr.spectral.nullmodes import SmoothNullModes
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
+OPERATORS = ("blur", "sr", "mosaic", "cs", "kspace", "points")
+# Valor que tenían, cuando aún no existían como opción, las claves que hoy
+# tienen otro valor por defecto: así se leen las corridas guardadas antes.
+LEGACY = {"operator": {"type": "kspace"}, "model": {"input": "pinv"}}
 
 
 # --------------------------------------------------------------------------
@@ -88,6 +102,27 @@ def validate(cfg):
         raise ValueError(f"método no entrenable: {cfg['method']!r} (opciones: {TRAINED})")
     if cfg["data"]["kind"] not in KINDS:
         raise ValueError(f"conjunto desconocido: {cfg['data']['kind']!r} (opciones: {KINDS})")
+    if cfg["operator"]["type"] not in OPERATORS:
+        raise ValueError(f"operador desconocido: {cfg['operator']['type']!r} (opciones: {OPERATORS})")
+    if cfg["gsnr"]["graph"] not in BOUNDARIES:
+        raise ValueError(f"grafo desconocido: {cfg['gsnr']['graph']!r} (opciones: {BOUNDARIES})")
+    if cfg["model"]["input"] not in INPUTS:
+        raise ValueError(f"entrada de la red desconocida: {cfg['model']['input']!r} (opciones: {INPUTS})")
+    if cfg["operator"]["noise_std"] < 0:
+        raise ValueError(f"noise_std no puede ser negativo: {cfg['operator']['noise_std']!r}")
+
+
+def complete_config(cfg):
+    """Rellena las claves que le falten a `cfg` (corridas guardadas antes de que
+    existiera una opción): con `LEGACY` si la opción ha cambiado de valor por
+    defecto desde entonces, y con configs/base.yaml en otro caso."""
+    return _merge(_merge(_read(CONFIGS / "base.yaml"), LEGACY), cfg)
+
+
+def read_run_config(run):
+    """Configuración guardada de una corrida, completada con los valores por defecto."""
+    with open(Path(run) / "config.yaml", encoding="utf-8") as f:
+        return complete_config(yaml.safe_load(f))
 
 
 # --------------------------------------------------------------------------
@@ -136,12 +171,48 @@ def build_mask(cfg):
 
 
 def build_operator(cfg, device):
-    """-> (op, hodge, S): operador de medida, Hodge y (solo para G) los modos de S."""
-    mask = build_mask(cfg)
-    n = cfg["data"]["size"]
-    op, hodge = KSpaceMask(mask).to(device), TorusHodge(n, n).to(device)
-    S = SmoothNullModes(mask, cfg["gsnr"]["p"], gsnr_modes(cfg)).to(device) if cfg["method"] == "G" else None
-    return op, hodge, S
+    """-> (op, hodge, S): operador de medida, Hodge y (solo para G) los modos de S.
+
+    operator.type, los modelos directos de GSNR:
+        blur    desenfoque gaussiano de desviación `sigma` (deblurring), con el
+                espacio nulo definido por la SVD truncada en `rcond`
+        sr      super-resolución: submuestreo espacial por `factor`
+        mosaic  una arista por sitio en tablero de ajedrez (demosaicing)
+        cs      primeras filas de Hadamard, la fracción `cs_ratio` (compressed sensing)
+    y los propios de TSNR:
+        kspace  submuestreo en espacio k (la misma máscara en ux y uy)
+        points  subconjunto aleatorio de aristas (`fraction`, `mask_seed`)
+    Con blur y kspace, P_N es una máscara de Fourier y S se aplica por FFT sobre
+    los modos de Hodge elegidos; con los demás es la S de GSNR (modos nulos más
+    suaves del grafo, densa).
+    """
+    o, g, n = cfg["operator"], cfg["gsnr"], cfg["data"]["size"]
+    hodge, S = TorusHodge(n, n), None
+    if o["type"] in ("blur", "kspace"):
+        if o["type"] == "blur":
+            op = GaussianBlur((n, n), o["sigma"], o["rcond"])
+            mask = op.measured
+        else:
+            mask = build_mask(cfg)
+            op = KSpaceMask(mask)
+        if cfg["method"] == "G":
+            S = SmoothNullModes(mask, g["p"], gsnr_modes(cfg))
+    else:
+        if o["type"] == "sr":
+            if n % o["factor"]:
+                raise ValueError(f"el factor {o['factor']} no divide al lado de la malla ({n})")
+            op = Downsampling(o["factor"], o["sr_mode"])
+        elif o["type"] == "mosaic":
+            op = PointSampling(mosaic_mask(n, n))
+        elif o["type"] == "cs":
+            op = HadamardCS((n, n), o["cs_ratio"])
+        else:
+            op = PointSampling(random_edge_mask(n, n, o["fraction"], o["mask_seed"]))
+        if cfg["method"] == "G":
+            if g["modes"] != "auto":
+                raise ValueError("gsnr.modes solo se puede elegir con los operadores blur y kspace")
+            S = GraphNullModes(op, (n, n), g["p"], g["graph"])
+    return op.to(device), hodge.to(device), None if S is None else S.to(device)
 
 
 def build_loss(cfg, op, hodge, S=None):
@@ -151,19 +222,24 @@ def build_loss(cfg, op, hodge, S=None):
     return TotalLoss(data, reg, lo["lam"])
 
 
+def build_net(cfg, op, hodge, S=None):
+    """Red del método de `cfg`, con el ancho, el relleno y la entrada configurados."""
+    m = cfg["model"]
+    return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"])
+
+
 def measure(op, x, noise_std=0.0, generator=None):
-    """y = A (x + ruido): ruido blanco de desviación `noise_std` visto por A."""
-    if noise_std:
-        x = x + noise_std * torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=generator)
-    return op(x)
+    """y = A x + w: ruido blanco de desviación `noise_std` en las medidas (ec. 1 de GSNR)."""
+    return op.measure(x, noise_std, generator)
 
 
 @torch.no_grad()
 def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=100):
     """Métricas medias de `method` sobre los campos `x` (ruido fijo por semilla).
 
-    El lote de 100 mantiene cada proceso cerca de 1,3 GB de GPU (con 1 000 reserva
-    3,6 GB y varias corridas en paralelo no caben en 8 GB)."""
+    El lote de 100 mantiene cada proceso cerca de 1,3 GB de GPU con la red de
+    GSNR (C = 64); con lotes de evaluación mucho mayores, varias corridas en
+    paralelo dejan de caber en 8 GB."""
     if model is not None:
         model.eval()
     gen = torch.Generator(device=x.device).manual_seed(noise_seed)
@@ -220,16 +296,39 @@ def learning_rate(cfg, step):
 # Entrenamiento
 # --------------------------------------------------------------------------
 
+def operator_tag(o):
+    """Partes del nombre que identifican al operador de medida."""
+    if o["type"] == "blur":
+        return [f"blur{o['sigma']}", f"rc{o['rcond']}"]
+    if o["type"] == "kspace":
+        return [f"f{o['fraction']}", ("mask" if o["mask"] == "uniform" else "vdmask") + str(o["mask_seed"])]
+    if o["type"] == "sr":
+        return [f"sr{o['factor']}" + ("" if o["sr_mode"] == "average" else "dec")]
+    if o["type"] == "mosaic":
+        return ["mosaic"]
+    if o["type"] == "cs":
+        return [f"cs{o['cs_ratio']}"]
+    return [f"pts{o['fraction']}", f"mask{o['mask_seed']}"]
+
+
+def input_matters(o):
+    """True si A^T y y A^+ y son entradas distintas para la red (A no es una isometría parcial)."""
+    return o["type"] == "blur" or (o["type"] == "sr" and o["sr_mode"] == "average")
+
+
 def run_name(cfg):
     """Nombre de la carpeta: método, datos, tamaño, red, operador y semillas."""
     d, o, m, t = cfg["data"], cfg["operator"], cfg["model"], cfg["train"]
     parts = [cfg["method"], d["kind"], f"n{d['size']}", f"tr{d['n_train'] or 'all'}",
-             f"w{m['base_channel']}", m["padding"], f"f{o['fraction']}",
-             ("mask" if o["mask"] == "uniform" else "vdmask") + str(o["mask_seed"])]
+             f"w{m['base_channel']}", m["padding"], *operator_tag(o)]
     if o["noise_std"]:
         parts.append(f"noise{o['noise_std']}")
+    if m["input"] == "pinv" and input_matters(o):
+        parts.append("pinvin")
     if cfg["method"] == "G":
         parts.append(f"p{cfg['gsnr']['p']}")
+        if o["type"] not in ("blur", "kspace") and cfg["gsnr"]["graph"] != "periodic":
+            parts.append(cfg["gsnr"]["graph"])
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
     return "_".join(parts + [f"seed{t['seed']}"])
@@ -240,7 +339,7 @@ def run_dir(cfg):
 
 
 def _same_experiment(a, b):
-    strip = lambda c: {k: v for k, v in c.items() if k not in ("device", "out")}
+    strip = lambda c: {k: v for k, v in complete_config(c).items() if k not in ("device", "out")}
     return strip(a) == strip(b)
 
 
@@ -297,7 +396,7 @@ def fit(cfg, fields=None, resume=False):
     subset = train_subset(len(x_train), cfg["data"]["n_train"], t["seed"])
 
     op, hodge, S = build_operator(cfg, device)
-    model = build_model(cfg["method"], op, hodge, S, cfg["model"]["base_channel"], cfg["model"]["padding"]).to(device)
+    model = build_net(cfg, op, hodge, S).to(device)
     criterion = build_loss(cfg, op, hodge, S)
     optimizer = torch.optim.Adam(model.parameters(), lr=t["lr"], fused=device.type == "cuda")
     noise = cfg["operator"]["noise_std"]

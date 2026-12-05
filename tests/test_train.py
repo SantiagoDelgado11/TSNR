@@ -4,13 +4,22 @@ import yaml
 
 import eval as ev
 import train as tr
-from conftest import blob_fields
+from conftest import SHARP, blob_fields
 from tsnr.hodge.projectors import TorusHodge
-from tsnr.metrics import NAMES
+from tsnr.metrics import NAMES, count_parameters
 from tsnr.models.heads import TRAINED
+from tsnr.operators.blur import GaussianBlur
+from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask
+from tsnr.operators.sampling import PointSampling
+from tsnr.operators.superres import Downsampling
+from tsnr.spectral.graphmodes import GraphNullModes
+from tsnr.spectral.nullmodes import SmoothNullModes
 
-FAST = ["model.base_channel=8", "train.steps=120", "train.eval_every=60", "train.batch_size=16", "device=cpu"]
+# Las pruebas del entrenador usan el desenfoque: con los campos de juguete se aprende en pocos pasos.
+# El operador por defecto (super-resolución) y los demás se prueban en `test_trains_with_every_operator`.
+FAST = ["model.base_channel=8", "train.steps=120", "train.eval_every=60", "train.batch_size=16", "device=cpu",
+        "operator.type=blur"]
 
 
 def config(tmp_path, method="T2", *extra):
@@ -18,13 +27,19 @@ def config(tmp_path, method="T2", *extra):
 
 
 def toy(mixed=False):
-    return {"train": blob_fields(256, 1, mixed=mixed), "val": blob_fields(64, 2, mixed=mixed)}
+    """Vórtices finos: el desenfoque de GSNR les quita ~11 % de la energía (como a los de CIFAR-10)."""
+    return {"train": blob_fields(256, 1, mixed=mixed, width=SHARP), "val": blob_fields(64, 2, mixed=mixed, width=SHARP)}
 
 
 def test_load_config_inherits_and_overrides():
     base = tr.load_config()
     assert base["method"] == "T2" and base["train"]["steps"] == 10000 and base["train"]["batch_size"] == 32
-    assert base["model"] == {"base_channel": 32, "padding": "circular"} and base["operator"]["fraction"] == 0.25
+    # modelo directo y red de GSNR: super-resolución x4, UNetLeon(C=64) con ceros y entrada A^T y, Adam 1e-3
+    assert base["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint"}
+    o = base["operator"]
+    assert (o["type"], o["factor"], o["sr_mode"], o["noise_std"]) == ("sr", 4, "average", 0.0)
+    assert (o["sigma"], o["rcond"], o["cs_ratio"], o["fraction"]) == (1.0, 0.05, 0.1, 0.25)
+    assert base["train"]["lr"] == 0.001 and base["gsnr"] == {"p": 0.6, "modes": "auto", "graph": "periodic"}
     cfg = tr.load_config(tr.CONFIGS / "B1.yaml", ["data.kind=coupled", "train.seed=3", "data.n_train=100"])
     assert cfg["method"] == "B1" and cfg["data"]["kind"] == "coupled"
     assert cfg["train"]["seed"] == 3 and cfg["data"]["n_train"] == 100
@@ -35,7 +50,8 @@ def test_load_config_inherits_and_overrides():
 
 
 def test_load_config_rejects_bad_input():
-    for bad in ("train.pasos=3", "nada.aqui=1", "method=B2", "method=B0", "data.kind=vortices"):
+    for bad in ("train.pasos=3", "nada.aqui=1", "method=B2", "method=B0", "data.kind=vortices",
+                "operator.type=inpainting", "model.input=y", "operator.noise_std=-0.1", "gsnr.graph=reflect"):
         with pytest.raises((KeyError, ValueError)):
             tr.load_config(None, [bad])
 
@@ -77,19 +93,123 @@ def test_learning_rate_schedule():
 def test_run_name_identifies_the_experiment():
     base = tr.load_config()
     name = tr.run_name(base)
-    assert name == "T2_sol_n32_trall_w32_circular_f0.25_mask0_seed0"
-    variants = ["method=B1", "data.kind=indep", "data.n_train=100", "model.base_channel=64",
-                "model.padding=zeros", "operator.fraction=0.5", "operator.mask_seed=3",
+    assert name == "T2_sol_n32_trall_w64_zeros_sr4_seed0"
+    variants = ["method=B1", "data.kind=indep", "data.n_train=100", "model.base_channel=32",
+                "model.padding=circular", "model.input=pinv", "operator.factor=2", "operator.sr_mode=decimate",
                 "operator.noise_std=0.1", "loss.lam=0.01", "train.seed=2", "method=G",
-                "operator.mask=variable"]
+                "operator.type=blur", "operator.type=mosaic", "operator.type=cs", "operator.type=points",
+                "operator.type=kspace"]
     names = {tr.run_name(tr.load_config(None, [v])) for v in variants}
     assert len(names) == len(variants) and name not in names
     assert tr.run_name(tr.load_config(tr.CONFIGS / "G.yaml")).endswith("_p0.6_seed0")
     assert tr.run_dir(base).name == name
-    assert "_vdmask0_" in tr.run_name(tr.load_config(None, ["operator.mask=variable"]))
+    named = lambda *extra: tr.run_name(tr.load_config(None, list(extra)))
+    # cada operador con sus propias claves; las de otro operador no cambian el nombre
+    assert named("operator.sr_mode=decimate").endswith("_sr4dec_seed0")
+    assert named("operator.type=blur") == "T2_sol_n32_trall_w64_zeros_blur1.0_rc0.05_seed0"
+    assert named("operator.type=blur", "operator.sigma=2.0", "operator.rcond=0.1").endswith("_blur2.0_rc0.1_seed0")
+    assert named("operator.type=blur", "operator.noise_std=0.05").endswith("_blur1.0_rc0.05_noise0.05_seed0")
+    assert named("operator.type=blur", "model.input=pinv").endswith("_blur1.0_rc0.05_pinvin_seed0")
+    assert named("operator.type=mosaic").endswith("_zeros_mosaic_seed0")
+    assert named("operator.type=cs").endswith("_cs0.1_seed0")
+    assert named("operator.type=points", "operator.mask_seed=3").endswith("_pts0.25_mask3_seed0")
+    assert named("operator.fraction=0.5", "operator.mask_seed=3", "operator.sigma=2.0", "operator.rcond=0.2") == name
+    # A^T y y A^+ y solo son entradas distintas si A no es una isometría parcial
+    for o in ("mosaic", "cs", "points", "kspace"):
+        assert named(f"operator.type={o}", "model.input=pinv") == named(f"operator.type={o}")
+    assert named("model.input=pinv").endswith("_sr4_pinvin_seed0")
+    assert named("operator.sr_mode=decimate", "model.input=pinv").endswith("_sr4dec_seed0")
+    # S de GSNR: el borde del grafo solo cuenta con G y fuera de Fourier
+    graph = lambda *extra: tr.run_name(tr.load_config(tr.CONFIGS / "G.yaml", ["gsnr.graph=open", *extra]))
+    assert graph().endswith("_sr4_p0.6_open_seed0") and "open" not in graph("operator.type=blur")
+    # espacio k, el operador original de TSNR
+    kspace = named("operator.type=kspace", "model.padding=circular", "model.base_channel=32")
+    assert kspace == "T2_sol_n32_trall_w32_circular_f0.25_mask0_seed0"
+    assert "_vdmask0_" in named("operator.type=kspace", "operator.mask=variable")
     assert tr.build_mask(tr.load_config(None, ["operator.mask=variable"])).shape == (32, 32)
     with pytest.raises(ValueError):
         tr.build_mask(tr.load_config(None, ["operator.mask=radial"]))
+
+
+def test_build_operator_for_every_forward_model():
+    """Los modelos directos de GSNR (y los dos de TSNR), con la S que le toca a cada uno."""
+    expected = {"blur": (GaussianBlur, SmoothNullModes), "kspace": (KSpaceMask, SmoothNullModes),
+                "sr": (Downsampling, GraphNullModes), "mosaic": (PointSampling, GraphNullModes),
+                "cs": (HadamardCS, GraphNullModes), "points": (PointSampling, GraphNullModes)}
+    assert set(expected) == set(tr.OPERATORS)
+    x = blob_fields(4, 0)
+    for name, (op_class, s_class) in expected.items():
+        extra = [f"operator.type={name}", "data.size=16"]
+        op, hodge, S = tr.build_operator(tr.load_config(None, extra), "cpu")
+        assert isinstance(op, op_class) and S is None and (hodge.H, hodge.W) == (16, 16)
+        op, _, S = tr.build_operator(tr.load_config(tr.CONFIGS / "G.yaml", extra), "cpu")
+        assert isinstance(S, s_class) and 0 < S.rank < 2 * 16 * 16
+        assert op(S.project(x)).abs().max() < (0.05 if name == "blur" else 1e-5)     # S vive en ker A
+    blur, _, _ = tr.build_operator(tr.load_config(None, ["operator.type=blur", "operator.sigma=2.0",
+                                                         "operator.rcond=0.1"]), "cpu")
+    assert (blur.shape, blur.sigma, blur.rcond) == ((32, 32), 2.0, 0.1)
+    cs, _, _ = tr.build_operator(tr.load_config(None, ["operator.type=cs"]), "cpu")
+    assert cs.m == 102                                               # el 10 % de GSNR
+    sr, _, _ = tr.build_operator(tr.load_config(None, ["operator.type=sr", "operator.sr_mode=decimate"]), "cpu")
+    assert sr(torch.zeros(1, 2, 32, 32)).shape == (1, 2, 8, 8)
+    with pytest.raises(ValueError):                                  # 3 no divide a 32
+        tr.build_operator(tr.load_config(None, ["operator.type=sr", "operator.factor=3"]), "cpu")
+    with pytest.raises(ValueError):                                  # los modos de Hodge de S solo existen en Fourier
+        tr.build_operator(tr.load_config(tr.CONFIGS / "G.yaml", ["operator.type=sr", "gsnr.modes=[c]"]), "cpu")
+
+
+def test_build_net_is_the_network_of_gsnr():
+    """UNetLeon(C=64) con ceros, alimentada con A^T y; la última 1x1 saca las tres cabezas."""
+    cfg = tr.load_config()
+    op, hodge, _ = tr.build_operator(cfg, "cpu")
+    net = tr.build_net(cfg, op, hodge)
+    assert count_parameters(net) == 7_782_402 - 130 + 390            # UNetLeon(2, 64) de GSNR con 6 salidas
+    assert net.net_input == "adjoint" and net.unet.dconv_down1[0].padding_mode == "zeros"
+    y = op(blob_fields(2, 0, n=32))
+    assert torch.equal(net.backproject(y), op.adjoint(y))
+    other = tr.build_net(tr.load_config(None, ["model.input=pinv", "model.padding=circular"]), op, hodge)
+    assert torch.equal(other.backproject(y), op.pinv(y)) and count_parameters(other) == count_parameters(net)
+
+
+def test_old_runs_keep_their_operator_and_network_input(tmp_path):
+    """Una corrida guardada antes del cambio no dice el operador: era espacio k con entrada A^+ y."""
+    old = {"method": "T1", "data": {"kind": "sol", "size": 32, "n_train": 100},
+           "model": {"base_channel": 32, "padding": "circular"},
+           "operator": {"fraction": 0.25, "mask": "uniform", "mask_seed": 0, "noise_std": 0.0}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
+    cfg = tr.read_run_config(tmp_path)
+    assert cfg["operator"]["type"] == "kspace" and cfg["model"]["input"] == "pinv"
+    assert cfg["model"]["base_channel"] == 32 and cfg["data"]["n_train"] == 100
+    assert tr.run_name(cfg) == "T1_sol_n32_tr100_w32_circular_f0.25_mask0_seed0"
+    assert isinstance(tr.build_operator(cfg, "cpu")[0], KSpaceMask)
+    assert ev.condition(cfg) == "espacio k, uniforme 25%, máscara 0 · red C=32, relleno circular"
+    # lo que la corrida sí dice, manda
+    new = tr.complete_config({"method": "T2", "operator": {"type": "blur"}, "model": {"input": "adjoint"}})
+    assert new["operator"]["type"] == "blur" and new["model"] == tr.load_config()["model"]
+
+
+def test_conditions_tell_operators_and_networks_apart():
+    labels, slugs = set(), set()
+    blur = "operator.type=blur"
+    variants = ([], [blur], [blur, "operator.sigma=2.0"], [blur, "operator.rcond=0.1"], [blur, "operator.noise_std=0.05"],
+                ["operator.noise_std=0.05"], ["model.padding=circular"], ["model.base_channel=32"],
+                ["model.input=pinv"], ["operator.sr_mode=decimate"],
+                ["operator.type=mosaic"], ["operator.type=cs"], ["operator.type=points"], ["operator.type=kspace"])
+    for extra in variants:
+        cfg = tr.load_config(None, extra)
+        labels.add(ev.condition(cfg))
+        slugs.add(ev.condition_slug(cfg))
+    assert len(labels) == len(slugs) == len(variants)
+    base = tr.load_config()
+    assert ev.condition(base) == "super-resolución ×4 · red C=64, relleno zeros"
+    assert ev.condition_slug(base) == "sr4_w64_zeros"
+    noisy = tr.load_config(None, [blur, "operator.noise_std=0.05", "operator.rcond=0.1"])
+    assert ev.condition(noisy) == "desenfoque gaussiano σ=1, corte 0.1, ruido 0.05 · red C=64, relleno zeros"
+    assert ev.condition_slug(noisy) == "blur1.0_rc0.1_w64_zeros_noise0.05"
+    assert ev.condition(tr.load_config(None, ["operator.type=cs"])).startswith("Hadamard 10%")
+    # ni el método ni la semilla ni el tamaño del entrenamiento son condiciones de medida
+    same = tr.load_config(tr.CONFIGS / "G.yaml", ["train.seed=2", "data.n_train=100"])
+    assert ev.condition(same) == ev.condition(base) and ev.condition_slug(same) == ev.condition_slug(base)
 
 
 def test_measure_adds_noise_seen_by_the_operator():
@@ -117,9 +237,10 @@ def test_fit_learns_and_saves(tmp_path):
     assert [h["step"] for h in history] == [100, 200, 300, 400]
     assert history[-1]["val_nrmse_null"] < 0.8                       # B0 deja 1.0 en el espacio nulo
     assert history[-1]["val_loss"] < 0.7 * history[0]["val_loss"]
-    assert history[-1]["val_residual"] < 1e-4                        # A x_hat = y
+    # con la SVD truncada A x_hat - y = A P_N (red - x): por debajo del corte, no cero
+    assert 1e-4 < history[-1]["val_residual"] < cfg["operator"]["rcond"]
     assert history[0]["lr"] > history[-1]["lr"] > 0                  # coseno
-    run = tmp_path / "T2_sol_n16_trall_w8_circular_f0.25_mask0_seed0"
+    run = tmp_path / "T2_sol_n16_trall_w8_zeros_blur1.0_rc0.05_seed0"
     assert run.is_dir()
     saved = yaml.safe_load((run / "config.yaml").read_text(encoding="utf-8"))
     assert saved["method"] == "T2" and saved["data"]["size"] == 16
@@ -150,10 +271,67 @@ def test_every_method_trains(tmp_path, method):
         run = next(tmp_path.iterdir())
         b2 = ev.evaluate_run(run, method="B2", device="cpu", fields=toy(mixed)["val"])
         # en datos solenoidales A^+ y ya es solenoidal: B2 no deja parte gradiente
-        assert b2["grad_ratio"] < 1e-5 and b2["residual"] < 1e-4
+        assert b2["grad_ratio"] < 1e-5 and b2["residual"] < cfg["operator"]["rcond"]
         assert history[-1]["val_grad_ratio"] > 1e-4                  # B1 sin proyectar sí la tiene
     if method in ("B3", "T1"):
         assert history[-1]["val_grad_ratio"] < 1e-5 and history[-1]["val_div"] < 1e-5
+
+
+@pytest.mark.parametrize("operator", ["sr", "mosaic", "cs", "points", "kspace"])
+@pytest.mark.parametrize("method", ["T2", "G"])
+def test_trains_with_every_operator(tmp_path, operator, method):
+    """La misma receta con los otros modelos directos: aquí ker A es exacto y A x_hat = y."""
+    cfg = config(tmp_path, method, f"operator.type={operator}", "gsnr.p=0.5")
+    history = tr.fit(cfg, toy(mixed=True))
+    assert len(history) == 2 and all(torch.isfinite(torch.tensor(h["val_loss"])) for h in history)
+    assert history[-1]["val_residual"] < 1e-4
+    run = next(tmp_path.iterdir())
+    assert run.name == tr.run_name(tr._merge(cfg, {"data": {"size": 16}})) and tr.operator_tag(cfg["operator"])[0] in run.name
+    again = ev.evaluate_run(run, device="cpu", fields=toy(mixed=True)["val"])
+    best = min(history, key=lambda h: h["val_nrmse"])
+    assert abs(again["nrmse"] - best["val_nrmse"]) < 1e-5            # eval reconstruye el mismo operador y la misma S
+    if operator in ("mosaic", "points", "kspace"):                   # en 120 pasos ya mejora a B0 (1.0)
+        assert history[-1]["val_nrmse_null"] < 1.0
+
+
+def test_blur_noise_is_amplified_unless_the_cut_is_raised(tmp_path):
+    """Modelo de GSNR y = A x + w: A^+ divide el ruido por los valores singulares que conserva."""
+    fields = toy()
+    b0 = {}
+    for rcond in (0.02, 0.2):
+        cfg = config(tmp_path / str(rcond), "T2", f"operator.rcond={rcond}", "operator.noise_std=0.05",
+                     "train.steps=20", "train.eval_every=20")
+        tr.fit(cfg, fields)
+        run = next((tmp_path / str(rcond)).iterdir())
+        assert "_noise0.05_" in run.name
+        b0[rcond] = ev.evaluate_run(run, method="B0", device="cpu", fields=fields["val"])
+    assert b0[0.02]["nrmse_range"] > 3 * b0[0.2]["nrmse_range"] > 0
+    assert b0[0.02]["nrmse"] > b0[0.2]["nrmse"]                      # con ruido, medir más frecuencias empeora A^+ y
+
+
+def test_wiener_baseline_for_the_noisy_blur(tmp_path):
+    """Tabla secundaria: desenfoque con ruido, con el filtro de Wiener como línea base lineal."""
+    data = toy(mixed=True)
+    extra = ("operator.noise_std=0.05", "operator.rcond=0.1", "data.kind=coupled", "train.steps=20",
+             "train.eval_every=20")
+    tr.fit(config(tmp_path / "blur", "T2", *extra), data)
+    tr.fit(config(tmp_path / "sr", "T2", "operator.type=sr", *extra), data)
+    run = next((tmp_path / "blur").iterdir())
+    w = ev.evaluate_run(run, method="W", device="cpu", fields=data["val"], train_fields=data["train"])
+    b0 = ev.evaluate_run(run, method="B0", device="cpu", fields=data["val"])
+    assert w["n_params"] == 0 and w["nrmse"] < b0["nrmse"]
+    assert w["nrmse_range"] < b0["nrmse_range"]                      # también filtra el ruido de la parte medida
+    assert 0.3 < w["nrmse_null"] < 1.0                               # y recupera parte de lo que A^+ descarta
+    kinds = ({"coupled": data["val"]}, {"coupled": data["train"]})
+    rows = ev.collect(tmp_path / "blur", "val", "cpu", *kinds)
+    assert sorted(r["method"] for r in rows) == ["B0", "T2", "W"]
+    text = ev.markdown_tables(ev.aggregate(rows), {}, "val")
+    assert "ruido 0.05" in text and "NRMSE rango" in text and "| W | — |" in text
+    # solo existe para el desenfoque
+    assert sorted(r["method"] for r in ev.collect(tmp_path / "sr", "val", "cpu", *kinds)) == ["B0", "T2"]
+    with pytest.raises(ValueError):
+        ev.evaluate_run(next((tmp_path / "sr").iterdir()), method="W", device="cpu", fields=data["val"],
+                        train_fields=data["train"])
 
 
 def test_fit_with_regularizer_and_noise(tmp_path):
@@ -266,14 +444,19 @@ def test_report_aggregates_seeds(tmp_path):
             tr.fit(config(tmp_path / "runs", method, f"train.seed={seed}", "train.steps=60", "train.eval_every=30"),
                    data)
     fields = {"sol": data["val"]}
-    rows = ev.collect(tmp_path / "runs", "val", "cpu", fields)
-    assert sorted(r["method"] for r in rows) == ["B0"] + ["B1"] * 2 + ["B2"] * 2 + ["T1"] * 2
+    rows = ev.collect(tmp_path / "runs", "val", "cpu", fields, {"sol": data["train"]})
+    # con el desenfoque entra también W (Wiener); B0 y W, una sola vez
+    assert sorted(r["method"] for r in rows) == ["B0"] + ["B1"] * 2 + ["B2"] * 2 + ["T1"] * 2 + ["W"]
     assert all((p / "metrics_val.yaml").exists() for p in (tmp_path / "runs").iterdir())
     assert ev.collect(tmp_path / "runs", "val", "cpu", fields) == rows          # reutiliza lo guardado
 
     table = ev.aggregate(rows)
     (key, methods), = table.items()
-    assert key[0] == "sol" and key[2] == 256 and list(methods) == ["B0", "B1", "B2", "T1"]
+    assert key[0] == "sol" and key[2] == 256 and list(methods) == ["B0", "W", "B1", "B2", "T1"]
+    assert methods["W"]["n_params"][0] == 0 and "best_step" not in methods["W"]
+    # sin ruido el desenfoque no esconde nada: el filtro inverso gana a todo lo demás
+    assert methods["W"]["nrmse"][0] < 0.1 * methods["B0"]["nrmse"][0]
+    assert methods["W"]["nrmse"][0] < min(methods[m]["nrmse"][0] for m in ("B1", "B2", "T1"))
     b1 = [r["metrics"]["nrmse"] for r in rows if r["method"] == "B1"]
     mean, std = methods["B1"]["nrmse"]
     assert methods["B1"]["n"] == 2 and methods["B1"]["seeds"] == [0, 1]
@@ -290,5 +473,6 @@ def test_report_aggregates_seeds(tmp_path):
     _, _, files = ev.write_report(tmp_path / "runs", tmp_path / "informe", "val", "cpu", fields=fields)
     text = (tmp_path / "informe" / "tabla_val.md").read_text(encoding="utf-8")
     assert "(a) solenoidal" in text and "| B2 | 2 |" in text and "T1 - B2" in text and "±" in text
+    assert "| W | — |" in text and "| B0 | — |" in text
     assert all(f.exists() for f in files) and {f.name for f in files} >= {"curvas_sol.png", "ejemplos_sol_rotacional.png"}
     assert ev.mean_std([1.0]) == (1.0, 0.0)

@@ -33,6 +33,21 @@ def test_zero_padding_sees_the_border():
         assert (net(x.roll(8, -1)) - net(x).roll(8, -1)).abs().max() > 1e-6
 
 
+def test_defaults_are_the_network_of_gsnr():
+    """UNetLeon(n_channels, base_channel=64) con relleno de ceros, como en `other_models.py`."""
+    from torch import nn
+    net = UNetLeon()
+    convs = [m for m in net.modules() if isinstance(m, nn.Conv2d)]
+    assert len(convs) == 15 and net.conv_last.kernel_size == (1, 1) and net.conv_last.out_channels == 2
+    assert all(c.padding_mode == "zeros" and c.padding == (1, 1) for c in convs if c.kernel_size == (3, 3))
+    assert net.dconv_down1[0].in_channels == 2 and net.dconv_down1[0].out_channels == 64
+    assert net.dconv_down4[0].out_channels == 512                    # 4 niveles: 64, 128, 256, 512
+    assert isinstance(net.maxpool, nn.MaxPool2d) and net.upsample.mode == "nearest"
+    assert not any(isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)) for m in net.modules())
+    ref = UNetLeon(2, 64, "zeros")
+    assert [(k, v.shape) for k, v in net.state_dict().items()] == [(k, v.shape) for k, v in ref.state_dict().items()]
+
+
 def test_same_parameters_as_gsnr():
     """Nombres y tamaños de GSNR: sus pesos se cargan sin cambios."""
     a, b = UNetLeon(2, 8, "circular").state_dict(), UNetLeon(2, 8, "zeros").state_dict()

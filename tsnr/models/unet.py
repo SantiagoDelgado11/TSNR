@@ -1,14 +1,18 @@
-"""U-Net predictora de GSNR (`UNetLeon`), con relleno periódico para el toro.
+"""U-Net predictora de GSNR (`UNetLeon`).
 
 Portada de `other_models.py` de https://github.com/yromariogh/GSNR, que a su vez
-la adapta de https://github.com/usuyama/pytorch-unet. La arquitectura y los
-nombres de las capas son los mismos; el único cambio es `padding_mode`:
+la adapta de https://github.com/usuyama/pytorch-unet. Es la red del artículo:
+codificador de cuatro niveles con bloques de doble convolución 3x3 + ReLU de C,
+2C, 4C y 8C canales (C = 64) y max-pooling 2x2; decodificador con
+sobremuestreo al vecino más cercano y conexiones de salto, y una convolución
+1x1 final. La arquitectura y los nombres de las capas son los mismos: los pesos
+de GSNR se cargan sin cambios. `padding_mode` elige el relleno:
 
-  "circular" (por defecto): las convoluciones envuelven el borde, coherente
-             con un campo definido en el toro. Lo hace `PeriodicConv2d`, que
-             rellena con dos concatenaciones: da exactamente lo mismo que
+  "zeros" (por defecto): la red original de GSNR.
+  "circular": las convoluciones envuelven el borde, coherente con un campo
+             definido en el toro. Lo hace `PeriodicConv2d`, que rellena con dos
+             concatenaciones: da exactamente lo mismo que
              `nn.Conv2d(padding_mode="circular")` y es ~1.5x más rápido.
-  "zeros":   reproduce la red original de GSNR.
 
 `out_channels` cambia solo la última convolución 1x1 (por defecto, tantos
 canales como la entrada, igual que GSNR). Los modelos de `heads.py` la usan
@@ -38,13 +42,13 @@ class PeriodicConv2d(nn.Conv2d):
         return F.conv2d(x, self.weight, self.bias)
 
 
-def conv3x3(in_channels, out_channels, padding_mode="circular"):
+def conv3x3(in_channels, out_channels, padding_mode="zeros"):
     if padding_mode == "circular":
         return PeriodicConv2d(in_channels, out_channels)
     return nn.Conv2d(in_channels, out_channels, 3, padding=1, padding_mode=padding_mode)
 
 
-def double_conv(in_channels, out_channels, padding_mode="circular"):
+def double_conv(in_channels, out_channels, padding_mode="zeros"):
     return nn.Sequential(
         conv3x3(in_channels, out_channels, padding_mode),
         nn.ReLU(inplace=True),
@@ -54,7 +58,7 @@ def double_conv(in_channels, out_channels, padding_mode="circular"):
 
 
 class UNetLeon(nn.Module):
-    def __init__(self, n_channels=2, base_channel=64, padding_mode="circular", out_channels=None):
+    def __init__(self, n_channels=2, base_channel=64, padding_mode="zeros", out_channels=None):
         super().__init__()
         c, pm = base_channel, padding_mode
         self.dconv_down1 = double_conv(n_channels, c, pm)

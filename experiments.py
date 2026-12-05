@@ -5,15 +5,26 @@ interrumpidas continúan, así que el comando se puede repetir hasta completar.
 
 Rejillas:
 
-    main    tabla B0-T2 (más B3 en (a) y la línea base G) sobre los conjuntos
-            (a), (b) y (c), con 100, 1 000 y todas las muestras de
-            entrenamiento y tres semillas. Operador compatible al 25 %.
-    robust  segunda tanda sobre (a) y (b) con todas las muestras: otras
-            semillas de máscara, máscara de densidad variable y ruido en las
-            medidas.
+    main     tabla B0-T2 (más B3 en (a) y la línea base G) sobre los conjuntos
+             (a), (b) y (c), con 100, 1 000 y todas las muestras de
+             entrenamiento y tres semillas. Modelo directo por defecto: la
+             super-resolución x4 de GSNR, que tiene espacio nulo exacto y no
+             conmuta con Hodge.
+    forward  los otros modelos directos de GSNR con espacio nulo exacto
+             (mosaico y Hadamard al 10 %, ninguno compatible) sobre (a) y (b),
+             con todas las muestras.
+    blur     tabla secundaria: el desenfoque gaussiano de GSNR sobre (a) y (b),
+             con ruido en las medidas. Sin ruido el desenfoque no tiene espacio
+             nulo (un filtro inverso lo reconstruye todo); con ruido, lo que
+             queda por debajo se pierde de verdad. `eval.py` añade ahí el
+             filtro de Wiener (W) como línea base lineal.
+
+Para repetir una rejilla con otro operador o con otra red, `--extra`:
+
+    python experiments.py --grid main --extra operator.type=kspace model.padding=circular
 
 Uso:
-    python experiments.py --grid main --workers 4
+    python experiments.py --grid main --workers 2
     python experiments.py --grid main --dry        # solo lista las corridas
 """
 import argparse
@@ -31,19 +42,29 @@ SEEDS = (0, 1, 2)
 N_TRAIN = (100, 1000, None)
 KINDS = ("sol", "coupled", "indep")
 
-# Condiciones de la segunda tanda: nombre -> sustituciones del operador
-ROBUST = {
-    "mask1": ["operator.mask_seed=1"],
-    "mask2": ["operator.mask_seed=2"],
-    "variable": ["operator.mask=variable"],
-    "noise0.1": ["operator.noise_std=0.1"],
+# Los otros modelos directos de GSNR con espacio nulo exacto: nombre -> sustituciones
+FORWARD = {
+    "mosaic": ["operator.type=mosaic"],
+    "cs": ["operator.type=cs"],
+}
+
+# Desenfoque con ruido 0.05 (el campo tiene RMS 1) y dos cortes de la SVD
+# truncada. El corte reparte el error entre lo que la ec. 2 no puede arreglar
+# (el ruido que A^+ amplifica en la parte medida) y lo que le toca a la red (la
+# parte que A^+ descarta). Medido sobre validación de (a), en NRMSE:
+#     corte 0.05: ruido amplificado 0.28, parte descartada 0.34
+#     corte 0.1:  ruido amplificado 0.14, parte descartada 0.44
+# y el filtro de Wiener se queda en 0.35.
+BLUR = {
+    "rc0.05": ["operator.type=blur", "operator.noise_std=0.05", "operator.rcond=0.05"],
+    "rc0.1": ["operator.type=blur", "operator.noise_std=0.05", "operator.rcond=0.1"],
 }
 
 
 def methods_for(kind, grid="main"):
     if grid == "main":
         return ["B1", "T1", "T2", "G"] + (["B3"] if kind == "sol" else [])
-    return ["B1", "T2"] + (["T1"] if kind == "sol" else [])
+    return ["B1", "T2", "G"] + (["T1"] if kind == "sol" else [])
 
 
 def main_grid():
@@ -52,13 +73,19 @@ def main_grid():
             for seed in SEEDS for n in N_TRAIN for kind in KINDS for m in methods_for(kind)]
 
 
-def robust_grid():
+def forward_grid():
     return [(m, [f"data.kind={kind}", f"train.seed={seed}", *extra])
-            for seed in SEEDS for extra in ROBUST.values() for kind in ("sol", "coupled")
-            for m in methods_for(kind, "robust")]
+            for seed in SEEDS for extra in FORWARD.values() for kind in ("sol", "coupled")
+            for m in methods_for(kind, "forward")]
 
 
-GRIDS = {"main": main_grid, "robust": robust_grid}
+def blur_grid():
+    return [(m, [f"data.kind={kind}", f"train.seed={seed}", *extra])
+            for seed in SEEDS for extra in BLUR.values() for kind in ("sol", "coupled")
+            for m in methods_for(kind, "blur")]
+
+
+GRIDS = {"main": main_grid, "forward": forward_grid, "blur": blur_grid}
 
 
 def job_config(method, overrides, out):
@@ -109,7 +136,7 @@ def run_grid(jobs, out, workers=4):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Lanza una rejilla de experimentos de TSNR.")
     parser.add_argument("--grid", choices=sorted(GRIDS), required=True)
-    parser.add_argument("--workers", type=int, default=4, help="Corridas simultáneas")
+    parser.add_argument("--workers", type=int, default=2, help="Corridas simultáneas")
     parser.add_argument("--out", type=str, default=str(ROOT / "results" / "runs"))
     parser.add_argument("--dry", action="store_true", help="Solo lista las corridas pendientes")
     parser.add_argument("--extra", nargs="*", default=[], metavar="CLAVE=VALOR",

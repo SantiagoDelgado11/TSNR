@@ -22,14 +22,19 @@ Además, como en la especificación:
     mix_fraction = dim R_mix / dim ker A,  dim R_mix = dim ker A - sum_j dim N_j
 
 Uso:
-    python -m tsnr.diagnostics --n 16 --fraction 0.25
+    python -m tsnr.diagnostics --n 16                        # super-resolución x4 de GSNR
+    python -m tsnr.diagnostics --n 16 --operator mosaic      # sr | mosaic | cs | blur | kspace | points
 """
 import argparse
 
 import torch
 
 from tsnr.hodge.projectors import MODES, TorusHodge
+from tsnr.operators.blur import GaussianBlur
+from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask
+from tsnr.operators.sampling import PointSampling, mosaic_mask, random_edge_mask
+from tsnr.operators.superres import Downsampling
 
 SV_TOL = 1e-8
 
@@ -88,12 +93,40 @@ def format_report(d):
     return "\n".join(lines)
 
 
+def named_operator(name, n, sigma=1.0, rcond=0.05, factor=4, cs_ratio=0.1, fraction=0.25, mask_seed=0):
+    """-> (operador, descripción) de uno de los modelos directos, en una malla n x n."""
+    if name == "blur":
+        op = GaussianBlur((n, n), sigma, rcond)
+        return op, f"desenfoque gaussiano sigma={sigma:g}, corte {rcond:g} ({op.measured_fraction:.0%} de frecuencias medidas)"
+    if name == "sr":
+        return Downsampling(factor), f"super-resolución x{factor} (media por bloque)"
+    if name == "mosaic":
+        return PointSampling(mosaic_mask(n, n)), "mosaico (una arista por sitio)"
+    if name == "cs":
+        op = HadamardCS((n, n), cs_ratio)
+        return op, f"Hadamard, primeras {op.m} filas de {op.n}"
+    if name == "kspace":
+        return (KSpaceMask(random_mask(n, n, fraction, seed=mask_seed)),
+                f"espacio k, {fraction:.0%} de frecuencias (semilla {mask_seed})")
+    if name == "points":
+        return (PointSampling(random_edge_mask(n, n, fraction, mask_seed)),
+                f"aristas al azar, {fraction:.0%} (semilla {mask_seed})")
+    raise ValueError(f"operador desconocido: {name!r}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Acoplamiento entre el espacio nulo y los modos de Hodge.")
     parser.add_argument("--n", type=int, default=16, help="Lado de la malla")
-    parser.add_argument("--fraction", type=float, default=0.25)
+    parser.add_argument("--operator", type=str, default="sr",
+                        choices=["blur", "sr", "mosaic", "cs", "kspace", "points"])
+    parser.add_argument("--sigma", type=float, default=1.0, help="blur: desviación del núcleo")
+    parser.add_argument("--rcond", type=float, default=0.05, help="blur: corte de la SVD truncada")
+    parser.add_argument("--factor", type=int, default=4, help="sr: factor de submuestreo")
+    parser.add_argument("--cs_ratio", type=float, default=0.1, help="cs: fracción de filas de Hadamard")
+    parser.add_argument("--fraction", type=float, default=0.25, help="kspace y points")
     parser.add_argument("--mask_seed", type=int, default=0)
     args = parser.parse_args()
-    mask = random_mask(args.n, args.n, args.fraction, seed=args.mask_seed)
-    print(f"KSpaceMask {args.n} x {args.n}, {args.fraction:.0%} de frecuencias (semilla {args.mask_seed})")
-    print(format_report(diagnose(KSpaceMask(mask).double(), TorusHodge(args.n, args.n))))
+    op, what = named_operator(args.operator, args.n, args.sigma, args.rcond, args.factor, args.cs_ratio,
+                              args.fraction, args.mask_seed)
+    print(f"{args.n} x {args.n}: {what}")
+    print(format_report(diagnose(op.double(), TorusHodge(args.n, args.n))))

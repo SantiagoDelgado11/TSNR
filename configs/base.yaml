@@ -1,5 +1,8 @@
 # Configuración base de TSNR. Los demás archivos de configs/ la heredan con
 # `base: base.yaml` y solo cambian el método.
+#
+# El modelo directo (operator) y la red (model) son los de GSNR; la
+# reconstrucción es la de TSNR: x_hat = A^+ y + sum_j P_N Pi_j G_j(A^T y).
 
 method: T2            # B1 | B3 | T1 | T2 | G   (B0 y B2 no se entrenan: ver eval.py)
 
@@ -11,15 +14,23 @@ data:
   chroma: cb          # canal de croma para phi: cb | cr
   grad_fraction: 0.5  # fracción de energía de la parte gradiente en los mixtos
 
-operator:
-  fraction: 0.25      # fracción de frecuencias medidas (misma máscara en ux y uy)
-  mask: uniform       # uniform | variable (densidad decreciente con la frecuencia)
-  mask_seed: 0
-  noise_std: 0.0      # ruido en las medidas, en unidades del campo (RMS 1)
+operator:             # y = A x + w, por componente del campo
+  type: sr            # de GSNR: sr | mosaic | cs | blur.  De TSNR: kspace | points
+  factor: 4           # sr: factor de submuestreo (GSNR usa 4)
+  sr_mode: average    # sr: average (media por bloque, el de GSNR) | decimate
+  sigma: 1.0          # blur: desviación del núcleo gaussiano, en celdas (GSNR: 1, 2, 3)
+  rcond: 0.05         # blur: corte relativo de la SVD truncada que define A^+ y el espacio nulo.
+                      #       El desenfoque no tiene espacio nulo exacto: úsalo con ruido (noise_std)
+  cs_ratio: 0.1       # cs: fracción m / n de filas de Hadamard medidas (GSNR usa 0.1)
+  fraction: 0.25      # kspace: fracción de frecuencias medidas; points: fracción de aristas
+  mask: uniform       # kspace: uniform | variable (densidad decreciente con la frecuencia)
+  mask_seed: 0        # kspace y points
+  noise_std: 0.0      # desviación del ruido blanco w en las medidas (el campo tiene RMS 1)
 
-model:
-  base_channel: 32    # ancho de UNetLeon
-  padding: circular   # circular | zeros
+model:                # la red de GSNR
+  base_channel: 64    # ancho C de UNetLeon (GSNR usa 64)
+  padding: zeros      # zeros (GSNR) | circular (periódico, como el toro)
+  input: adjoint      # lo que ve la red: adjoint = A^T y (GSNR) | pinv = A^+ y
 
 loss:
   weights: {g: 1.0, c: 1.0, h: 1.0}
@@ -28,14 +39,15 @@ loss:
   cheb_degree: 30
 
 gsnr:                 # solo para el método G
-  p: 0.6              # fracción de modos nulos en S (elegida con coverage.py)
-  modes: auto         # auto = c en datos solenoidales, gc en mixtos
+  p: 0.6              # fracción de modos nulos en S (se elige con coverage.py)
+  modes: auto         # blur y kspace: auto = c en datos solenoidales, gc en mixtos
+  graph: periodic     # sr/mosaic/cs/points: grafo de 4 vecinos periodic (toro) | open (con bordes, como GSNR)
 
 train:
   steps: 10000
   batch_size: 32
   lr: 0.001
-  scheduler: cosine   # cosine (de lr a 0 en `steps` pasos) | constant
+  scheduler: cosine   # cosine (de lr a 0 en `steps` pasos) | constant (como GSNR)
   eval_every: 500     # pasos entre evaluaciones sobre validación
   patience: null      # parada temprana: nº de evaluaciones sin mejorar; null = apagada
   seed: 0

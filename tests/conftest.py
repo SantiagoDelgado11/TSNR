@@ -37,6 +37,13 @@ def dense_apply(M, u):
     return (u.reshape(u.shape[0], -1) @ Mt.T).reshape(u.shape)
 
 
+def dense_operator(op, H, W):
+    """Matriz densa (m x 2HW) float64 de un operador de medida real: columna i = A e_i."""
+    n = 2 * H * W
+    basis = torch.eye(n, dtype=torch.float64).reshape(n, 2, H, W)
+    return op(basis).reshape(n, -1).T.contiguous()
+
+
 @pytest.fixture(scope="session")
 def cifar_data():
     """CIFAR-10 en datasets/. Si falta, los tests que lo usan FALLAN (no se saltan
@@ -49,20 +56,29 @@ def cifar_data():
                 "(o salta estos tests a propósito con TSNR_SKIP_CIFAR=1)", pytrace=False)
 
 
-def blob_fields(count, seed, n=16, mixed=False):
+SHARP = (0.5, 1.2)
+
+
+def blob_fields(count, seed, n=16, mixed=False, width=(1.5, 3.0)):
     """Campos de juguete (count, 2, n, n) float32 con RMS 1: un vórtice gaussiano
     por campo y, si `mixed`, también una fuente gaussiana (parte gradiente).
 
     Están localizados en el espacio, así que sus frecuencias no medidas se
     pueden predecir desde las medidas. (Un campo gaussiano estacionario no
     serviría: sus coeficientes de Fourier son independientes.)
+
+    `width` es el rango del ancho de los vórtices, en celdas. Con el de por
+    defecto los campos son tan suaves que el desenfoque de GSNR no les quita
+    nada (energía nula ~ 2e-5); `width=SHARP` deja estructura fina que perder.
     """
     from tsnr.complex.grid import d0, d1T
     g = torch.Generator().manual_seed(seed)
 
+    width_range = width
+
     def blobs():
         center = torch.rand(count, 2, generator=g) * n
-        width = 1.5 + 1.5 * torch.rand(count, generator=g)
+        width = width_range[0] + (width_range[1] - width_range[0]) * torch.rand(count, generator=g)
         sign = torch.randn(count, generator=g)
         r = torch.arange(n, dtype=torch.float32)
         dy = (r[None, :, None] - center[:, 0, None, None] + n / 2) % n - n / 2

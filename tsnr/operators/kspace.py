@@ -88,3 +88,12 @@ class KSpaceMask(LinearOperator):
 
     def null_proj(self, x):
         return torch.fft.ifft2((1 - self.mask) * torch.fft.fft2(x, norm="ortho"), norm="ortho").real
+
+    def noise(self, y, generator=None):
+        """Ruido blanco en las frecuencias medidas, con simetría hermítica.
+
+        Es la transformada de un campo real blanco, vista por la máscara: así
+        las medidas ruidosas siguen siendo las de un campo real (E|w_k|^2 = 1).
+        """
+        white = torch.randn(y.shape, device=y.device, dtype=y.real.dtype, generator=generator)
+        return self.forward(white)

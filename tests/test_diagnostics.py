@@ -66,3 +66,21 @@ def test_mixing_is_detected_by_trace_but_saturates_in_operator_norm():
         assert 1e-3 < d["modes"][j]["mu_tr"] < 0.5
         assert 0 < d["modes"][j]["kappa_tr"] < 1
     assert "mu_op" in diagnostics.format_report(d)
+
+
+def test_named_operators_are_the_forward_models_of_gsnr():
+    """El diagnóstico dice cuáles conmutan con Hodge: el desenfoque sí, el resto mezcla."""
+    n, hodge, mix = 16, TorusHodge(16, 16), {}
+    for name in ("blur", "sr", "mosaic", "cs", "kspace", "points"):
+        op, what = diagnostics.named_operator(name, n)
+        assert isinstance(what, str) and what
+        d = diagnostics.diagnose(op.double(), hodge)
+        assert 0 < d["dim_null"] < d["n_edges"]
+        mix[name] = d["mix_fraction"]
+    assert mix["blur"] == 0 and mix["kspace"] == 0               # máscaras de Fourier: compatibles
+    assert mix["mosaic"] > 0.5                                   # medir una componente por sitio lo mezcla casi todo
+    assert 0 < mix["sr"] < mix["mosaic"] and mix["cs"] > 0 and mix["points"] > 0
+    blur, what = diagnostics.named_operator("blur", 16, sigma=2.0, rcond=0.1)
+    assert (blur.sigma, blur.rcond) == (2.0, 0.1) and "sigma=2" in what
+    with pytest.raises(ValueError):
+        diagnostics.named_operator("inpainting", 8)
