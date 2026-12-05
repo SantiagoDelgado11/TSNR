@@ -29,6 +29,27 @@ def random_mask(H, W, fraction, center=4, seed=0):
     return (s >= thr).to(torch.float32)
 
 
+def variable_density_mask(H, W, fraction, center=4, seed=0, power=2.0):
+    """Máscara aleatoria de densidad variable con simetría hermítica.
+
+    Como `random_mask`, pero la probabilidad de medir una frecuencia decae con
+    su radio: peso w(k) = (1 + |k|^2)^(-power / 2), con |k| en ciclos por
+    malla. Muestreo ponderado sin reemplazo (claves u^(1/w)) por pares
+    {k, -k}; el centro `center` x `center` va siempre incluido.
+    """
+    g = torch.Generator().manual_seed(seed)
+    u = torch.rand(H, W, generator=g, dtype=torch.float64)
+    ky = (torch.fft.fftfreq(H) * H).round().abs()[:, None]
+    kx = (torch.fft.fftfreq(W) * W).round().abs()[None, :]
+    w = (1.0 + kx ** 2 + ky ** 2) ** (-power / 2)
+    s = u ** (1.0 / w)
+    s = torch.maximum(s, hermitian_flip(s))
+    s[(ky <= center // 2) & (kx <= center // 2)] = 2.0
+    n = max(1, min(H * W, round(fraction * H * W)))
+    thr = s.flatten().sort(descending=True).values[n - 1]
+    return (s >= thr).to(torch.float32)
+
+
 class KSpaceMask(LinearOperator):
     """A x = mask * fft2(x, norm="ortho") por componente.
 

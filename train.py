@@ -3,12 +3,27 @@
     y = A x (+ ruido),   x_hat = modelo(y),   pérdida por componente de Hodge
     en el espacio nulo (o el error en los modos de S para la línea base GSNR)
 
+Presupuesto por pasos (no por épocas), Adam con scheduler de coseno, y cada
+`eval_every` pasos una evaluación sobre validación. En la carpeta de la
+corrida quedan:
+
+    config.yaml    configuración completa
+    best.pt        pesos del mejor modelo por NRMSE de validación
+    last.pt        punto de control para reanudar (se borra al terminar)
+    history.yaml   historial de validación
+    curves.png     curvas de entrenamiento
+    summary.yaml   resumen; su presencia marca la corrida como terminada
+
+El conjunto de test no se usa aquí: solo lo lee eval.py.
+
 Uso:
     python train.py --config configs/T2.yaml
     python train.py --config configs/B1.yaml --set data.kind=coupled train.seed=1
+    python train.py --config configs/T2.yaml --resume      # continúa o salta si ya terminó
 """
 import argparse
 import copy
+import math
 import time
 from pathlib import Path
 
@@ -20,7 +35,7 @@ from tsnr.hodge.projectors import TorusHodge
 from tsnr.losses import CoefficientLoss, HodgeNullLoss, SmoothReg, TotalLoss
 from tsnr.metrics import MetricMeter, count_parameters, field_metrics
 from tsnr.models.heads import TRAINED, build_model, reconstruct
-from tsnr.operators.kspace import KSpaceMask, random_mask
+from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
 from tsnr.spectral.nullmodes import SmoothNullModes
 
 ROOT = Path(__file__).resolve().parent
@@ -111,10 +126,19 @@ def gsnr_modes(cfg):
     return tuple(modes)
 
 
+def build_mask(cfg):
+    o, n = cfg["operator"], cfg["data"]["size"]
+    if o["mask"] == "uniform":
+        return random_mask(n, n, o["fraction"], seed=o["mask_seed"])
+    if o["mask"] == "variable":
+        return variable_density_mask(n, n, o["fraction"], seed=o["mask_seed"])
+    raise ValueError(f"tipo de máscara desconocido: {o['mask']!r}")
+
+
 def build_operator(cfg, device):
     """-> (op, hodge, S): operador de medida, Hodge y (solo para G) los modos de S."""
-    o, n = cfg["operator"], cfg["data"]["size"]
-    mask = random_mask(n, n, o["fraction"], seed=o["mask_seed"])
+    mask = build_mask(cfg)
+    n = cfg["data"]["size"]
     op, hodge = KSpaceMask(mask).to(device), TorusHodge(n, n).to(device)
     S = SmoothNullModes(mask, cfg["gsnr"]["p"], gsnr_modes(cfg)).to(device) if cfg["method"] == "G" else None
     return op, hodge, S
@@ -154,76 +178,201 @@ def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion
     return out
 
 
-def batches(indices, batch_size, generator):
-    """Flujo infinito de lotes de índices, por épocas barajadas sin repetición."""
-    batch_size = min(batch_size, len(indices))
-    while True:
-        order = indices[torch.randperm(len(indices), generator=generator)]
-        for s in range(0, len(order) - batch_size + 1, batch_size):
-            yield order[s:s + batch_size]
+class BatchSampler:
+    """Lotes de índices por épocas barajadas sin repetición, con estado guardable."""
+
+    def __init__(self, indices, batch_size, seed):
+        self.indices = indices.cpu()
+        self.batch_size = min(batch_size, len(indices))
+        self.generator = torch.Generator().manual_seed(seed)
+        self.order, self.pos = None, 0
+
+    def next(self):
+        if self.order is None or self.pos + self.batch_size > len(self.order):
+            self.order = self.indices[torch.randperm(len(self.indices), generator=self.generator)]
+            self.pos = 0
+        batch = self.order[self.pos:self.pos + self.batch_size]
+        self.pos += self.batch_size
+        return batch
+
+    def state_dict(self):
+        return {"generator": self.generator.get_state(), "order": self.order, "pos": self.pos}
+
+    def load_state_dict(self, state):
+        self.generator.set_state(state["generator"].cpu())
+        self.order, self.pos = state["order"].cpu(), state["pos"]
+
+
+def learning_rate(cfg, step):
+    """Tasa de aprendizaje del paso `step` (1..steps)."""
+    t = cfg["train"]
+    if t["scheduler"] == "constant":
+        return t["lr"]
+    if t["scheduler"] == "cosine":                      # de lr a 0 a lo largo del presupuesto
+        return t["lr"] * 0.5 * (1 + math.cos(math.pi * (step - 1) / t["steps"]))
+    raise ValueError(f"scheduler desconocido: {t['scheduler']!r}")
 
 
 # --------------------------------------------------------------------------
 # Entrenamiento
 # --------------------------------------------------------------------------
 
+def run_name(cfg):
+    """Nombre de la carpeta: método, datos, tamaño, red, operador y semillas."""
+    d, o, m, t = cfg["data"], cfg["operator"], cfg["model"], cfg["train"]
+    parts = [cfg["method"], d["kind"], f"n{d['size']}", f"tr{d['n_train'] or 'all'}",
+             f"w{m['base_channel']}", m["padding"], f"f{o['fraction']}",
+             ("mask" if o["mask"] == "uniform" else "vdmask") + str(o["mask_seed"])]
+    if o["noise_std"]:
+        parts.append(f"noise{o['noise_std']}")
+    if cfg["method"] == "G":
+        parts.append(f"p{cfg['gsnr']['p']}")
+    if cfg["loss"]["lam"]:
+        parts.append(f"lam{cfg['loss']['lam']}")
+    return "_".join(parts + [f"seed{t['seed']}"])
+
+
 def run_dir(cfg):
-    d, t = cfg["data"], cfg["train"]
-    return Path(cfg["out"]) / f"{cfg['method']}_{d['kind']}_seed{t['seed']}"
+    return Path(cfg["out"]) / run_name(cfg)
 
 
-def fit(cfg, fields=None):
+def _same_experiment(a, b):
+    strip = lambda c: {k: v for k, v in c.items() if k not in ("device", "out")}
+    return strip(a) == strip(b)
+
+
+def save_curves(path, history, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    steps = [h["step"] for h in history]
+    fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))
+    axs[0].plot(steps, [h["train_loss"] for h in history], label="entrenamiento")
+    axs[0].plot(steps, [h["val_loss"] for h in history], label="validación")
+    axs[0].set(xlabel="paso", ylabel="pérdida", yscale="log", title="Pérdida")
+    axs[1].plot(steps, [h["val_nrmse"] for h in history], label="total")
+    axs[1].plot(steps, [h["val_nrmse_null"] for h in history], label="espacio nulo")
+    best = min(history, key=lambda h: h["val_nrmse"])
+    axs[1].axvline(best["step"], color="gray", ls=":", lw=1)
+    axs[1].set(xlabel="paso", ylabel="NRMSE de validación", title="Error de reconstrucción")
+    for ax in axs:
+        ax.grid(alpha=0.3)
+        ax.legend(frameon=False)
+    fig.suptitle(title, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def fit(cfg, fields=None, resume=False):
     """Entrena `cfg["method"]` y devuelve el historial de validación.
 
-    `fields`: dict opcional {"train": tensor, "val": tensor} (N, 2, n, n) para
-    no leer CIFAR-10 (tests). Guarda en `run_dir(cfg)` config.yaml, model.pt e
-    history.yaml.
+    fields : dict opcional {"train": tensor, "val": tensor} (N, 2, n, n) para no
+             leer CIFAR-10 (tests).
+    resume : si la corrida ya terminó, devuelve su historial sin entrenar; si
+             hay un punto de control, continúa desde él. Sin `resume`, empieza
+             de cero aunque existan archivos.
     """
     validate(cfg)
     t = cfg["train"]
     device = pick_device(cfg["device"])
+    if fields is not None:
+        cfg = _merge(cfg, {"data": {"size": fields["train"].shape[-1]}})
+    out = run_dir(cfg)
+    if resume and (out / "summary.yaml").exists():
+        with open(out / "config.yaml", encoding="utf-8") as f:
+            if not _same_experiment(yaml.safe_load(f), cfg):
+                raise ValueError(f"{out} contiene una corrida con otra configuración")
+        print(f"ya terminada, se salta: {out}")
+        with open(out / "history.yaml", encoding="utf-8") as f:
+            return yaml.safe_load(f)
+
     torch.manual_seed(t["seed"])
     if fields is None:
         fields = {s: load_fields(cfg, s, device) for s in ("train", "val")}
     x_train, x_val = fields["train"].to(device), fields["val"].to(device)
-    cfg = _merge(cfg, {"data": {"size": x_train.shape[-1]}})
-    subset = train_subset(len(x_train), cfg["data"]["n_train"], t["seed"]).to(device)
+    subset = train_subset(len(x_train), cfg["data"]["n_train"], t["seed"])
 
     op, hodge, S = build_operator(cfg, device)
     model = build_model(cfg["method"], op, hodge, S, cfg["model"]["base_channel"], cfg["model"]["padding"]).to(device)
     criterion = build_loss(cfg, op, hodge, S)
-    optimizer = torch.optim.Adam(model.parameters(), lr=t["lr"])
+    optimizer = torch.optim.Adam(model.parameters(), lr=t["lr"], fused=device.type == "cuda")
     noise = cfg["operator"]["noise_std"]
+    sampler = BatchSampler(subset, t["batch_size"], t["seed"])
+    noise_gen = torch.Generator(device=device).manual_seed(t["seed"])
 
-    out = run_dir(cfg)
+    state = {"step": 0, "history": [], "best_step": 0, "best_val": math.inf, "bad_evals": 0,
+             "running": 0.0, "n_running": 0, "seconds": 0.0}
     out.mkdir(parents=True, exist_ok=True)
+    if resume and (out / "last.pt").exists():
+        ckpt = torch.load(out / "last.pt", map_location=device, weights_only=False)
+        if not _same_experiment(ckpt["config"], cfg):
+            raise ValueError(f"{out} contiene un punto de control con otra configuración")
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        sampler.load_state_dict(ckpt["sampler"])
+        noise_gen.set_state(ckpt["noise_gen"].cpu())
+        state = ckpt["state"]
+        print(f"se reanuda desde el paso {state['step']}: {out}")
     with open(out / "config.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+    n_params = count_parameters(model)
     print(f"{cfg['method']} | {cfg['data']['kind']} | {len(subset)} campos de entrenamiento | "
-          f"{count_parameters(model) / 1e6:.3f} M parámetros | {device} | {out}")
+          f"{n_params / 1e6:.3f} M parámetros | {device} | {out}", flush=True)
 
-    sampler = torch.Generator().manual_seed(t["seed"])
-    noise_gen = torch.Generator(device=device).manual_seed(t["seed"])
-    stream = batches(subset.cpu(), t["batch_size"], sampler)
-    history, running, n_run, t0 = [], 0.0, 0, time.time()
-    for step in range(1, t["steps"] + 1):
+    history, t0, stopped = state["history"], time.time() - state["seconds"], False
+    running = torch.as_tensor(state["running"], device=device)
+    for step in range(state["step"] + 1, t["steps"] + 1):
         model.train()
-        x = x_train[next(stream).to(device)]
+        for group in optimizer.param_groups:
+            group["lr"] = learning_rate(cfg, step)
+        x = x_train[sampler.next().to(device)]
         loss = criterion(model(measure(op, x, noise, noise_gen)), x)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
-        running, n_run = running + loss.detach(), n_run + 1
-        if step % t["eval_every"] == 0 or step == t["steps"]:
-            val = evaluate(cfg["method"], model, op, hodge, x_val, noise, criterion=criterion)
-            history.append({"step": step, "seconds": time.time() - t0, "train_loss": float(running) / n_run,
-                            **{f"val_{k}": v for k, v in val.items()}})
-            running, n_run = 0.0, 0
-            print(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
-                  f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f})", flush=True)
-    torch.save(model.state_dict(), out / "model.pt")
-    with open(out / "history.yaml", "w", encoding="utf-8") as f:
-        yaml.safe_dump(history, f, sort_keys=False)
+        running = running + loss.detach()
+        state["n_running"] += 1
+        if step % t["eval_every"] and step != t["steps"]:
+            continue
+
+        val = evaluate(cfg["method"], model, op, hodge, x_val, noise, criterion=criterion)
+        history.append({"step": step, "lr": learning_rate(cfg, step), "seconds": time.time() - t0,
+                        "train_loss": float(running) / state["n_running"],
+                        **{f"val_{k}": v for k, v in val.items()}})
+        running, state["n_running"] = torch.zeros((), device=device), 0
+        improved = val["nrmse"] < state["best_val"]
+        if improved:
+            state.update(best_val=val["nrmse"], best_step=step, bad_evals=0)
+            torch.save(model.state_dict(), out / "best.pt")
+        else:
+            state["bad_evals"] += 1
+        print(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
+              f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}){' *' if improved else ''}", flush=True)
+        state.update(step=step, seconds=time.time() - t0, running=0.0)
+        torch.save({"config": cfg, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "sampler": sampler.state_dict(), "noise_gen": noise_gen.get_state(), "state": state},
+                   out / "last.pt")
+        with open(out / "history.yaml", "w", encoding="utf-8") as f:
+            yaml.safe_dump(history, f, sort_keys=False)
+        if t["patience"] is not None and state["bad_evals"] >= t["patience"]:
+            print(f"parada temprana en el paso {step}: {t['patience']} evaluaciones sin mejorar")
+            stopped = True
+            break
+
+    best = next(h for h in history if h["step"] == state["best_step"])
+    summary = {"run": out.name, "method": cfg["method"], "kind": cfg["data"]["kind"],
+               "n_train": int(len(subset)), "seed": t["seed"], "n_params": n_params,
+               "steps_budget": t["steps"], "steps_run": history[-1]["step"], "stopped_early": stopped,
+               "best_step": state["best_step"], "seconds": history[-1]["seconds"],
+               "best_val": {k[4:]: v for k, v in best.items() if k.startswith("val_")},
+               "final_val": {k[4:]: v for k, v in history[-1].items() if k.startswith("val_")}}
+    save_curves(out / "curves.png", history, out.name)
+    with open(out / "summary.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(summary, f, sort_keys=False)
+    (out / "last.pt").unlink(missing_ok=True)
+    print(f"mejor modelo: paso {state['best_step']}, NRMSE val {state['best_val']:.4f} | "
+          f"{history[-1]['seconds']:.0f} s", flush=True)
     return history
 
 
@@ -232,9 +381,11 @@ def build_parser():
     parser.add_argument("--config", type=str, default=None, help="YAML de configs/ (por defecto, base.yaml)")
     parser.add_argument("--set", nargs="*", default=[], metavar="CLAVE=VALOR",
                         help="Sustituciones, por ejemplo data.kind=coupled train.seed=1")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continúa desde el último punto de control (o salta si ya terminó)")
     return parser
 
 
 if __name__ == "__main__":
     args = build_parser().parse_args()
-    fit(load_config(args.config, args.set))
+    fit(load_config(args.config, args.set), resume=args.resume)

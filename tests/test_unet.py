@@ -42,3 +42,18 @@ def test_same_parameters_as_gsnr():
     assert a["conv_last.weight"].shape == (2, 8, 1, 1)
     n = sum(p.numel() for p in UNetLeon(2, 64).parameters())
     assert n == 7_782_402
+
+
+def test_periodic_conv_matches_torch_circular_padding():
+    """PeriodicConv2d = nn.Conv2d(padding_mode="circular"): mismos pesos, misma salida."""
+    from torch import nn
+    from tsnr.models.unet import PeriodicConv2d
+    torch.manual_seed(0)
+    ours, ref = PeriodicConv2d(3, 5).double(), nn.Conv2d(3, 5, 3, padding=1, padding_mode="circular").double()
+    assert [(k, v.shape) for k, v in ours.state_dict().items()] == [(k, v.shape) for k, v in ref.state_dict().items()]
+    ref.load_state_dict(ours.state_dict())
+    x = torch.randn(2, 3, 8, 12, dtype=torch.float64, requires_grad=True)
+    assert (ours(x) - ref(x)).abs().max() < 1e-12
+    g1, = torch.autograd.grad(ours(x).pow(2).sum(), x)
+    g2, = torch.autograd.grad(ref(x).pow(2).sum(), x)
+    assert (g1 - g2).abs().max() < 1e-10

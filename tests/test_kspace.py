@@ -6,7 +6,7 @@ from conftest import TOL, dense_apply, rand_field
 from oracle import tsnr_toy
 from tsnr.hodge.projectors import MODES, TorusHodge
 from tsnr.operators.base import LinearOperator
-from tsnr.operators.kspace import KSpaceMask, hermitian_flip, random_mask
+from tsnr.operators.kspace import KSpaceMask, hermitian_flip, random_mask, variable_density_mask
 
 
 @pytest.fixture
@@ -103,3 +103,21 @@ def test_commutes_with_hodge(shape, gen, op, j):
     a = op.null_proj(hodge.project(j, u))
     b = hodge.project(j, op.null_proj(u))
     assert (a - b).abs().max() < TOL
+
+
+def test_variable_density_mask_properties():
+    H = W = 32
+    m = variable_density_mask(H, W, 0.25, seed=3)
+    assert set(m.unique().tolist()) == {0.0, 1.0}
+    assert torch.equal(m, hermitian_flip(m)) and m[0, 0] == 1
+    assert abs(int(m.sum()) - 0.25 * H * W) <= 1
+    ky = (torch.fft.fftfreq(H) * H).abs()[:, None]
+    kx = (torch.fft.fftfreq(W) * W).abs()[None, :]
+    assert m[(ky <= 2) & (kx <= 2)].all()                       # centro siempre medido
+    r = (kx ** 2 + ky ** 2).sqrt()
+    low, high = m[(r > 3) & (r <= 8)].mean(), m[r > 12].mean()
+    assert low > 3 * high                                       # más denso en las frecuencias bajas
+    uniform = random_mask(H, W, 0.25, seed=3)
+    assert abs(uniform[(r > 3) & (r <= 8)].mean() - uniform[r > 12].mean()) < 0.15
+    assert not torch.equal(m, variable_density_mask(H, W, 0.25, seed=4))
+    KSpaceMask(m)                                               # válida como operador
