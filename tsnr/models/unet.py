@@ -8,6 +8,11 @@ nombres de las capas son los mismos; el único cambio es `padding_mode`:
              con un campo definido en el toro.
   "zeros":   reproduce la red original de GSNR.
 
+`out_channels` cambia solo la última convolución 1x1 (por defecto, tantos
+canales como la entrada, igual que GSNR). Los modelos de `heads.py` la usan
+como cabezas: una convolución 1x1 con 2k canales de salida son k cabezas de 2
+canales sobre el mismo tronco.
+
 El lado de la entrada debe ser múltiplo de 8 (tres reducciones a la mitad).
 """
 import torch
@@ -24,7 +29,7 @@ def double_conv(in_channels, out_channels, padding_mode="circular"):
 
 
 class UNetLeon(nn.Module):
-    def __init__(self, n_channels=2, base_channel=64, padding_mode="circular"):
+    def __init__(self, n_channels=2, base_channel=64, padding_mode="circular", out_channels=None):
         super().__init__()
         c, pm = base_channel, padding_mode
         self.dconv_down1 = double_conv(n_channels, c, pm)
@@ -39,7 +44,7 @@ class UNetLeon(nn.Module):
         self.dconv_up2 = double_conv(c * 6, c * 2, pm)
         self.dconv_up1 = double_conv(c * 3, c, pm)
 
-        self.conv_last = nn.Conv2d(c, n_channels, 1)
+        self.conv_last = nn.Conv2d(c, out_channels or n_channels, 1)
 
     def forward(self, x):
         if x.shape[-2] % 8 or x.shape[-1] % 8:

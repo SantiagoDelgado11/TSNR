@@ -47,3 +47,29 @@ def cifar_data():
         pytest.skip("CIFAR-10 no está en datasets/ y TSNR_SKIP_CIFAR=1")
     pytest.fail("falta CIFAR-10 en datasets/: descárgalo con `python -m tsnr.data.cifar` "
                 "(o salta estos tests a propósito con TSNR_SKIP_CIFAR=1)", pytrace=False)
+
+
+def blob_fields(count, seed, n=16, mixed=False):
+    """Campos de juguete (count, 2, n, n) float32 con RMS 1: un vórtice gaussiano
+    por campo y, si `mixed`, también una fuente gaussiana (parte gradiente).
+
+    Están localizados en el espacio, así que sus frecuencias no medidas se
+    pueden predecir desde las medidas. (Un campo gaussiano estacionario no
+    serviría: sus coeficientes de Fourier son independientes.)
+    """
+    from tsnr.complex.grid import d0, d1T
+    g = torch.Generator().manual_seed(seed)
+
+    def blobs():
+        center = torch.rand(count, 2, generator=g) * n
+        width = 1.5 + 1.5 * torch.rand(count, generator=g)
+        sign = torch.randn(count, generator=g)
+        r = torch.arange(n, dtype=torch.float32)
+        dy = (r[None, :, None] - center[:, 0, None, None] + n / 2) % n - n / 2
+        dx = (r[None, None, :] - center[:, 1, None, None] + n / 2) % n - n / 2
+        return sign[:, None, None] * torch.exp(-(dx ** 2 + dy ** 2) / (2 * width[:, None, None] ** 2))
+
+    u = d1T(blobs())
+    if mixed:
+        u = u + d0(blobs())
+    return u / u.pow(2).mean(dim=(1, 2, 3), keepdim=True).sqrt()

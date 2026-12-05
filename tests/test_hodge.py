@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import torch
 
-import dense_ref
 from conftest import TOL, dense_apply, rand_field, rand_scalar
+from oracle import tsnr_toy
 from tsnr.complex.grid import d0, d0T, d1, d1T
 from tsnr.hodge.projectors import MODES, TorusHodge
 
@@ -61,13 +61,13 @@ def test_subspaces(shape, gen):
 @pytest.mark.parametrize("j", MODES)
 def test_project_matches_dense(shape, gen, j):
     hodge, u = TorusHodge(*shape), rand_field(gen, *shape)
-    P = dense_ref.hodge_projectors(*shape)[j]
+    P = tsnr_toy.hodge_projectors(*shape)[j]
     assert (hodge.project(j, u) - dense_apply(P, u)).abs().max() < TOL
 
 
 def test_laplacian_matches_dense(shape, gen):
     hodge, u = TorusHodge(*shape), rand_field(gen, *shape)
-    L = dense_ref.hodge_laplacian(*shape)
+    L = tsnr_toy.hodge_laplacian(*shape)
     assert (hodge.laplacian(u) - dense_apply(L, u)).abs().max() < TOL
 
 
@@ -80,7 +80,7 @@ def test_laplacian_is_lam_in_fourier(shape, gen):
 
 def test_dense_reference_is_consistent(shape):
     """Sanidad de la propia referencia: beta_1 = 2 y Pi_g + Pi_c + Pi_h = I."""
-    P = dense_ref.hodge_projectors(*shape)
+    P = tsnr_toy.hodge_projectors(*shape)
     n = 2 * shape[0] * shape[1]
     assert round(np.trace(P["h"])) == 2
     assert np.abs(P["g"] + P["c"] + P["h"] - np.eye(n)).max() < TOL

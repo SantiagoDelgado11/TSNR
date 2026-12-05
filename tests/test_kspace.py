@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-import dense_ref
 from conftest import TOL, dense_apply, rand_field
+from oracle import tsnr_toy
 from tsnr.hodge.projectors import MODES, TorusHodge
 from tsnr.operators.base import LinearOperator
 from tsnr.operators.kspace import KSpaceMask, hermitian_flip, random_mask
@@ -53,7 +53,7 @@ def test_adjoint(shape, gen, op):
 
 def test_forward_matches_dense(shape, gen, op):
     x = rand_field(gen, *shape)
-    A = torch.from_numpy(dense_ref.kspace_matrix(op.mask.numpy().astype(float)))
+    A = torch.from_numpy(tsnr_toy.kspace_matrix(op.mask.numpy().astype(float)))
     ref = (x.reshape(3, -1).to(A.dtype) @ A.T).reshape(3, 2, *shape)
     assert (op.forward(x) - ref).abs().max() < TOL
 
@@ -61,8 +61,8 @@ def test_forward_matches_dense(shape, gen, op):
 def test_pinv_matches_dense(shape, gen, op):
     """pinv = adjoint de verdad: coincide con la pseudoinversa densa."""
     y = rand_meas(gen, 3, *shape)
-    Ar = dense_ref.realify(dense_ref.kspace_matrix(op.mask.numpy().astype(float)))
-    Ap = torch.from_numpy(np.linalg.pinv(Ar, rcond=dense_ref.RCOND))
+    Ar = tsnr_toy.realify(tsnr_toy.kspace_matrix(op.mask.numpy().astype(float)))
+    Ap = torch.from_numpy(np.linalg.pinv(Ar, rcond=tsnr_toy.RCOND))
     yr = torch.cat([y.real.reshape(3, -1), y.imag.reshape(3, -1)], dim=1)
     ref = (yr @ Ap.T).reshape(3, 2, *shape)
     assert (op.pinv(y) - ref).abs().max() < TOL
@@ -70,7 +70,7 @@ def test_pinv_matches_dense(shape, gen, op):
 
 def test_null_proj_matches_dense(shape, gen, op):
     x = rand_field(gen, *shape)
-    G = dense_ref.kspace_gram(op.mask.numpy().astype(float))
+    G = tsnr_toy.kspace_gram(op.mask.numpy().astype(float))
     PN = np.eye(G.shape[0]) - G
     assert (op.null_proj(x) - dense_apply(PN, x)).abs().max() < TOL
 

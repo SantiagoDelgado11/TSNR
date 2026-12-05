@@ -1,0 +1,41 @@
+# Configuración base de TSNR. Los demás archivos de configs/ la heredan con
+# `base: base.yaml` y solo cambian el método.
+
+method: T2            # B1 | B3 | T1 | T2 | G   (B0 y B2 no se entrenan: ver eval.py)
+
+data:
+  size: 32            # lado de la malla (resolución nativa de CIFAR-10)
+  kind: sol           # sol (a) | coupled (b) | indep (c)
+  n_train: null       # nº de campos de entrenamiento; null = los 45 000
+  margin: 3           # píxeles de la ventana de los potenciales
+  chroma: cb          # canal de croma para phi: cb | cr
+  grad_fraction: 0.5  # fracción de energía de la parte gradiente en los mixtos
+
+operator:
+  fraction: 0.25      # fracción de frecuencias medidas (misma máscara en ux y uy)
+  mask_seed: 0
+  noise_std: 0.0      # ruido en las medidas, en unidades del campo (RMS 1)
+
+model:
+  base_channel: 32    # ancho de UNetLeon
+  padding: circular   # circular | zeros
+
+loss:
+  weights: {g: 1.0, c: 1.0, h: 1.0}
+  lam: 0.0            # peso del regularizador h(T); 0 = apagado
+  tau: 1.0            # h(l) = 1 - exp(-tau * l)
+  cheb_degree: 30
+
+gsnr:                 # solo para el método G
+  p: 0.6              # fracción de modos nulos en S (elegida con coverage.py)
+  modes: auto         # auto = c en datos solenoidales, gc en mixtos
+
+train:
+  steps: 10000
+  batch_size: 32
+  lr: 0.001
+  eval_every: 500     # pasos entre evaluaciones sobre validación
+  seed: 0
+
+device: cuda
+out: results/runs

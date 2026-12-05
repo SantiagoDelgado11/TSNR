@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-import dense_ref
 from conftest import TOL, dense_apply, rand_field
+from oracle import tsnr_toy
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.operators.kspace import KSpaceMask, random_mask
 from tsnr.spectral.chebyshev import cheb_apply, cheb_coeffs
@@ -21,8 +21,8 @@ def h_exp(lam):           # h(0) != 0: hace visible el envoltorio con P_N
 
 
 def dense_T(shape, op):
-    L = dense_ref.hodge_laplacian(*shape)
-    PN = np.eye(L.shape[0]) - dense_ref.kspace_gram(op.mask.numpy().astype(float))
+    L = tsnr_toy.hodge_laplacian(*shape)
+    PN = np.eye(L.shape[0]) - tsnr_toy.kspace_gram(op.mask.numpy().astype(float))
     T = PN @ L @ PN
     return 0.5 * (T + T.T), PN
 

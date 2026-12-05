@@ -1,7 +1,7 @@
 import torch
 
-import dense_ref
 from conftest import TOL, rand_field, rand_scalar
+from oracle import tsnr_toy
 from tsnr.complex.grid import d0, d0T, d1, d1T
 
 
@@ -27,7 +27,7 @@ def test_d1_adjoint(shape, gen):
 
 def test_match_dense_incidence(shape, gen):
     H, W = shape
-    D0, D1 = (torch.from_numpy(M) for M in dense_ref.incidence(H, W))
+    D0, D1 = (torch.from_numpy(M) for M in tsnr_toy.incidence(H, W))
     phi, u = rand_scalar(gen, H, W), rand_field(gen, H, W)
     B = u.shape[0]
     uf, pf = u.reshape(B, -1), phi.reshape(B, -1)

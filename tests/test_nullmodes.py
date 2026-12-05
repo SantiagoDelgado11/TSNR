@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-import dense_ref
 from conftest import TOL, dense_apply, rand_field, rand_scalar
+from oracle import tsnr_toy
 from tsnr.complex.grid import d0, d1T
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.operators.kspace import KSpaceMask, random_mask
@@ -20,9 +20,9 @@ def mask(shape):
 
 def dense_projector(shape, mask, modes, tau):
     """Proyector sobre los autovectores de T_J con autovalor en (0, tau]."""
-    L = dense_ref.hodge_laplacian(*shape)
-    PN = np.eye(L.shape[0]) - dense_ref.kspace_gram(mask.numpy().astype(float))
-    P = dense_ref.hodge_projectors(*shape)
+    L = tsnr_toy.hodge_laplacian(*shape)
+    PN = np.eye(L.shape[0]) - tsnr_toy.kspace_gram(mask.numpy().astype(float))
+    P = tsnr_toy.hodge_projectors(*shape)
     PJ = sum(P[j] for j in modes)
     T = PN @ PJ @ L @ PJ @ PN
     lam, V = np.linalg.eigh(0.5 * (T + T.T))
