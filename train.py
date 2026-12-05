@@ -159,8 +159,11 @@ def measure(op, x, noise_std=0.0, generator=None):
 
 
 @torch.no_grad()
-def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=1000):
-    """Métricas medias de `method` sobre los campos `x` (ruido fijo por semilla)."""
+def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=100):
+    """Métricas medias de `method` sobre los campos `x` (ruido fijo por semilla).
+
+    El lote de 100 mantiene cada proceso cerca de 1,3 GB de GPU (con 1 000 reserva
+    3,6 GB y varias corridas en paralelo no caben en 8 GB)."""
     if model is not None:
         model.eval()
     gen = torch.Generator(device=x.device).manual_seed(noise_seed)

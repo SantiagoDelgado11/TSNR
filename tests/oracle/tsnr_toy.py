@@ -139,3 +139,23 @@ def coupling(mask, tol=1e-8):
     out["dim_mix"] = dim_null - total
     out["mix_fraction"] = out["dim_mix"] / dim_null
     return out
+
+
+def subspace_projector(H, W, modes):
+    """Proyector sobre la suma de los modos de Hodge `modes`."""
+    P = hodge_projectors(H, W)
+    return sum(P[j] for j in modes)
+
+
+def intersection_projector(mask, modes=("c", "h"), tol=1e-8):
+    """Proyector ortogonal sobre ker A ∩ C, C = suma de los modos `modes`.
+
+    Los vectores de la intersección son los autovectores de Pi_C P_N Pi_C con
+    autovalor 1.
+    """
+    H, W = np.asarray(mask).shape[-2:]
+    PN, PC = null_projector(mask), subspace_projector(H, W, modes)
+    M = PC @ PN @ PC
+    lam, V = np.linalg.eigh(0.5 * (M + M.T))
+    Vi = V[:, lam > 1 - tol]
+    return Vi @ Vi.T

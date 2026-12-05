@@ -1,4 +1,4 @@
-"""Submuestreo en espacio k con la misma máscara en ambas componentes."""
+"""Submuestreo en espacio k, con la misma máscara en ambas componentes o una por componente."""
 import torch
 
 from tsnr.operators.base import LinearOperator
@@ -53,21 +53,29 @@ def variable_density_mask(H, W, fraction, center=4, seed=0, power=2.0):
 class KSpaceMask(LinearOperator):
     """A x = mask * fft2(x, norm="ortho") por componente.
 
-    Con FFT ortonormal y máscara hermítica, A^T A es un proyector ortogonal
-    real, así que pinv = adjoint y P_N x = ifft2((1 - mask) * fft2(x)).real.
+    `mask` es (H, W), la misma en ambas componentes (el operador conmuta con
+    los proyectores de Hodge: caso compatible), o (2, H, W), una por componente
+    (no conmuta). Con FFT ortonormal y máscaras hermíticas, A^T A es un
+    proyector ortogonal real, así que pinv = adjoint y
+    P_N x = ifft2((1 - mask) * fft2(x)).real.
     """
 
     def __init__(self, mask):
         super().__init__()
         mask = torch.as_tensor(mask)
-        if mask.ndim != 2:
-            raise ValueError("la máscara debe tener forma (H, W)")
+        if mask.ndim not in (2, 3) or (mask.ndim == 3 and mask.shape[0] != 2):
+            raise ValueError("la máscara debe tener forma (H, W) o (2, H, W)")
         mask = (mask != 0).to(torch.float32)
         if not torch.equal(mask, hermitian_flip(mask)):
             raise ValueError("la máscara no tiene simetría hermítica (mask[k] != mask[-k])")
-        if mask[0, 0] != 1:
+        if not bool((mask[..., 0, 0] == 1).all()):
             raise ValueError("la máscara debe incluir el DC")
         self.register_buffer("mask", mask, persistent=False)
+
+    @property
+    def compatible(self):
+        """True si las dos componentes comparten máscara."""
+        return self.mask.ndim == 2 or bool(torch.equal(self.mask[0], self.mask[1]))
 
     def forward(self, x):
         return self.mask * torch.fft.fft2(x, norm="ortho")
