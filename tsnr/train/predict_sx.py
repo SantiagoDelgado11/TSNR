@@ -144,9 +144,11 @@ def run_dir(args):
 
 def main(args):
     """Entrena con los campos de CIFAR-10."""
-    train = CIFARFields("train", size=args.n, root=args.data_root)
-    test = CIFARFields("test", size=args.n, root=args.data_root)
-    return fit(args, train, test)
+    if args.n != 32:
+        raise SystemExit("los campos de CIFAR-10 son de 32 x 32: usa --n 32")
+    train = CIFARFields("train", args.kind, root=args.data_root)
+    val = CIFARFields("val", args.kind, root=args.data_root)
+    return fit(args, train, val)
 
 
 def fit(args, train, test):
@@ -213,7 +215,9 @@ def fit(args, train, test):
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Entrena G(y) ~ S x en el toro.")
-    parser.add_argument("--n", type=int, default=64, help="Lado de la malla (múltiplo de 8)")
+    parser.add_argument("--n", type=int, default=32, help="Lado de la malla (múltiplo de 8)")
+    parser.add_argument("--kind", type=str, default="sol", choices=["sol", "coupled", "indep"],
+                        help="Conjunto de campos de CIFAR-10")
     parser.add_argument("--fraction", type=float, default=0.25,
                         help="Fracción de frecuencias medidas")
     parser.add_argument("--mask_seed", type=int, default=0, help="Semilla de la máscara")
@@ -229,9 +233,9 @@ def build_parser():
     parser.add_argument("--lr", type=float, default=1e-3, help="Tasa de aprendizaje")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--num_train_images", type=int, default=None,
-                        help="Campos de entrenamiento (por defecto, los 50 000)")
+                        help="Campos de entrenamiento (por defecto, los 45 000)")
     parser.add_argument("--num_val_images", type=int, default=None,
-                        help="Campos de validación (por defecto, los 10 000)")
+                        help="Campos de validación (por defecto, los 5 000)")
     parser.add_argument("--device", type=str, default="cuda", help="cuda o cpu")
     parser.add_argument("--amp", action="store_true",
                         help="Precisión mixta en la red (solo CUDA; más rápido)")
