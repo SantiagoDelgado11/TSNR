@@ -170,7 +170,7 @@ niveles con C = 64, Adam 1e-3 constante, 50 épocas, lotes de 32):
 | config | tarea | tamaño |
 |---|---|---|
 | `sr4_128.yaml` | super-resolución ×4 (media de bloques) | 128 × 128 |
-| `blur_64.yaml` | desenfoque gaussiano, σ = 1 | 64 × 64 |
+| `blur_64.yaml` | desenfoque gaussiano, σ = 1 (corte de `A⁺` en 0.5) | 64 × 64 |
 | `demosaic_64.yaml` | demosaicing, mosaico de Bayer RGGB | 64 × 64 |
 | `cs_64.yaml` | compressed sensing, primeras filas de Hadamard, m/n = 0.1 | 64 × 64 |
 
@@ -192,7 +192,12 @@ PSNR, SSIM y RMSE: el error en el rango de `A` (`nrmse_range`), en el espacio
 nulo (`nrmse_null`), y el de cada componente de Hodge, entero (`err_c`,
 `err_h`) y dentro del espacio nulo (`null_c`, `null_h`). El PSNR toma 1 como
 rango (imágenes en [0, 1]). Con ruido el error del rango no baja con ningún
-método de la ec. 2: `A⁺y` se queda con el ruido de las medidas.
+método de la ec. 2: `A⁺y` se queda con el ruido de las medidas, y con
+varianza 0.05 (desviación 0.224) eso pone el techo del PSNR (unos 13 dB en
+super-resolución, donde el RMSE del rango es la desviación del ruido). Por lo
+mismo el desenfoque usa un corte alto (`operator.rcond: 0.5`): con 0.05 la
+pseudoinversa multiplica el ruido por hasta 20. El nivel de ruido es
+`operator.noise_std`.
 
     python few_data.py --config configs/celeba/demosaic_64.yaml --methods T2 G        # n_train = 500 ... 10 000
     python few_data.py --config configs/celeba/sr4_128.yaml --methods T2 GC --seeds 0 1 2
@@ -207,8 +212,9 @@ método de la ec. 2: `A⁺y` se queda con el ruido de las medidas.
 que la de 10 000 (con `--by-epochs`, las mismas épocas, como GSNR).
 `resolution_shift.py` evalúa una corrida a otra resolución sin reentrenar: el
 operador se reconstruye a ese tamaño y la red, que es convolucional, es la
-misma. La S densa de GSNR está atada al tamaño con el que se calculó y sale
-como «no aplicable»; GSNR-Chebyshev y TSNR sí se pueden mover.
+misma. La S densa de GSNR hay que volver a calcularla al tamaño nuevo: se
+hace mientras quepa (hasta 64 × 64) y por encima sale como «no aplicable»;
+GSNR-Chebyshev y TSNR se mueven a cualquier tamaño.
 
 ### GSNR-Chebyshev (§8)
 
@@ -228,9 +234,9 @@ autodescomposición densa.
 
 Esa es la escalera de ablación, con la misma implementación en los tres
 peldaños. Claves de `cheb`: `filter` (`step`, `heat`, `identity`), `cutoff`
-(`auto` o un autovalor), `width`, `tau`, `degree` y `laplacian`. Cuesta unas
-cuatro veces más por paso que TSNR (grado 20: 42 aplicaciones de `P_N` por
-filtro).
+(`auto` o un autovalor), `width`, `tau`, `degree` y `laplacian`. Es más caro
+por paso que TSNR (grado 20: 42 aplicaciones de `P_N` por filtro, y hay uno en
+el modelo y otro en la pérdida), sobre todo con Hadamard.
 
 ### Mejoras de entrenamiento (§7), apagadas por defecto
 
