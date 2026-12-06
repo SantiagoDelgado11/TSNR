@@ -66,7 +66,9 @@ def shift_rows(runs, size, split="test", device="cuda", fields=None, native=()):
         try:
             metrics = ei.evaluate_run(run, split, None, device, images(cfg, size), size=size)
             rows.append({**row, "where": "desplazada", "size": size, "metrics": metrics})
-        except ValueError as error:                       # la S densa no existe a otro tamaño
+        except ValueError as error:
+            if cfg["method"] != "G":                      # solo la S densa deja de existir a otro tamaño
+                raise
             rows.append({**row, "where": "desplazada", "size": size, "error": str(error)})
         key = ei.task(tr._merge(cfg, {"data": {"size": size}}))
         if key not in reference_done:                     # A^+ y a la resolución nueva, una vez por tarea
