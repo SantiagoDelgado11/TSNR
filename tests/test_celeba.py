@@ -171,7 +171,7 @@ def test_task_configs_replicate_gsnr():
     sr = tr.load_config(CONFIGS / "sr4_128.yaml")["operator"]
     assert (sr["factor"], sr["sr_mode"]) == (4, "average")
     blur, cs = (tr.load_config(CONFIGS / f"{t}.yaml")["operator"] for t in ("blur_64", "cs_64"))
-    assert blur["sigma"] == 1.0 and cs["cs_ratio"] == 0.1
+    assert blur["sigma"] == 1.0 and blur["rcond"] == 0.5 and cs["cs_ratio"] == 0.1
 
 
 def test_default_config_is_still_the_cifar_fields():
@@ -223,7 +223,7 @@ def test_build_operator_for_images():
         assert (hodge.neighbors, hodge.boundary) == (4, "open")
         op, _, S = tr.build_operator(tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16", "method=G"]), "cpu")
         assert isinstance(S, ChannelNullModes) and 0 < S.rank < 3 * 16 * 16
-        assert op(S.project(x)).abs().max() < (0.05 if task == "blur_64" else 1e-5)     # S vive en ker A
+        assert op(S.project(x)).abs().max() < (0.5 if task == "blur_64" else 1e-5)      # S vive en ker A (hasta el corte)
     _, hodge, S = tr.build_operator(tr.load_config(CONFIGS / "cs_64.yaml", [
         "data.size=16", "method=G", "graph.neighbors=8", "graph.boundary=periodic"]), "cpu")
     assert (hodge.neighbors, hodge.boundary, S.neighbors, S.boundary) == (8, "periodic", 8, "periodic")

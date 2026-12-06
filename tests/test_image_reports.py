@@ -79,7 +79,7 @@ def test_evaluate_run_matches_validation(tmp_path):
 def test_task_and_variant_labels():
     label = lambda task, *extra: ei.task(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
     assert label("sr4_128") == "super-resolución ×4 · 128 × 128 · ruido σ² = 0.05"
-    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.05 · 64 × 64"
+    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.5 · 64 × 64"
     assert label("cs_64").startswith("Hadamard 10% · 64 × 64")
     name = lambda *extra: ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", list(extra)))
     assert name() == "TSNR" and name("method=B1") == "Red de espacio nulo"
