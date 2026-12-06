@@ -13,8 +13,14 @@ class TorusHodge(nn.Module):
     """Proyectores Pi_g (gradiente), Pi_c (rotacional), Pi_h (armónico).
 
     Sin parámetros. Los símbolos de Fourier se guardan en complex128 y se
-    convierten al dtype de la entrada en cada llamada.
+    convierten al dtype de la entrada en cada llamada. `modes`, `degree` y
+    `lmax` (cota del espectro de L_1) describen la descomposición a quien la
+    usa sin saber si es esta o la de 0-cocadenas (`tsnr.hodge.scalar`).
     """
+
+    modes = MODES
+    degree = 1
+    lmax = 8.0
 
     def __init__(self, H, W):
         super().__init__()

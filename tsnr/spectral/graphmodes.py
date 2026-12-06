@@ -25,6 +25,7 @@ autodescomposición de una matriz 2HW x 2HW. Vale para mallas pequeñas (a
 """
 import torch
 
+from tsnr.complex.graph import graph_laplacian
 from tsnr.operators.base import LinearOperator
 
 BOUNDARIES = ("periodic", "open")
@@ -33,18 +34,9 @@ LMAX = 8.0          # cota del espectro del laplaciano de 4 vecinos
 
 def grid_laplacian(u, boundary="periodic"):
     """Laplaciano de 4 vecinos (grado menos vecinos) sobre las dos últimas dimensiones."""
-    if boundary == "periodic":
-        return (4 * u - u.roll(1, -1) - u.roll(-1, -1) - u.roll(1, -2) - u.roll(-1, -2))
-    if boundary == "open":
-        out = torch.zeros_like(u)
-        dx = u[..., :, 1:] - u[..., :, :-1]
-        out[..., :, 1:] += dx
-        out[..., :, :-1] -= dx
-        dy = u[..., 1:, :] - u[..., :-1, :]
-        out[..., 1:, :] += dy
-        out[..., :-1, :] -= dy
-        return out
-    raise ValueError(f"borde desconocido: {boundary!r} (opciones: {BOUNDARIES})")
+    if boundary not in BOUNDARIES:
+        raise ValueError(f"borde desconocido: {boundary!r} (opciones: {BOUNDARIES})")
+    return graph_laplacian(u, 4, boundary)
 
 
 @torch.no_grad()

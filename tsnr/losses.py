@@ -37,16 +37,17 @@ class HodgeNullLoss(nn.Module):
 
     def __init__(self, op, hodge, weights=None):
         super().__init__()
-        weights = {j: 1.0 for j in MODES} if weights is None else dict(weights)
-        if set(weights) - set(MODES):
-            raise ValueError(f"pesos de modos desconocidos: {sorted(set(weights) - set(MODES))}")
+        self.modes = tuple(getattr(hodge, "modes", MODES))       # (g, c, h) con k = 1; (c, h) con k = 0
+        weights = {j: 1.0 for j in self.modes} if weights is None else dict(weights)
+        if set(weights) - set(self.modes):
+            raise ValueError(f"pesos de modos desconocidos: {sorted(set(weights) - set(self.modes))}")
         self.op, self.hodge = op, hodge
-        self.weights = {j: float(weights.get(j, 0.0)) for j in MODES}
+        self.weights = {j: float(weights.get(j, 0.0)) for j in self.modes}
 
     def components(self, x_hat, x):
         """-> {j: mean(|P_N Pi_j (x_hat - x)|^2)} de los modos con peso no nulo."""
         parts = self.hodge.split(x_hat - x)
-        return {j: self.op.null_proj(parts[j]).pow(2).mean() for j in MODES if self.weights[j] != 0}
+        return {j: self.op.null_proj(parts[j]).pow(2).mean() for j in self.modes if self.weights[j] != 0}
 
     def forward(self, x_hat, x):
         return sum(self.weights[j] * v for j, v in self.components(x_hat, x).items())
@@ -99,7 +100,7 @@ class SmoothReg(nn.Module):
             self.coeffs[j] = c
 
     def T(self, v):
-        """T v = P_N L_1 P_N v."""
+        """T v = P_N L_k P_N v."""
         return self.op.null_proj(self.hodge.laplacian(self.op.null_proj(v)))
 
     def filtered(self, j, v):
