@@ -53,20 +53,27 @@ primera vez que se usa `tsnr.data.cifar`).
     python train.py --config configs/T2.yaml --set operator.type=blur operator.noise_std=0.05 operator.rcond=0.1
     python train.py --config configs/T2.yaml --resume   # continúa una corrida interrumpida
 
-    python experiments.py --grid main --workers 2      # tabla principal: super-resolución x4 (117 corridas)
-    python experiments.py --grid forward --workers 2   # mosaico y Hadamard (42)
-    python experiments.py --grid blur --workers 2      # tabla secundaria: desenfoque con ruido (42)
+    python experiments.py --grid main --workers 2      # GSNR y TSNR, super-resolución x4 (54 corridas)
+    python experiments.py --grid forward --workers 2   # GSNR y TSNR, mosaico y Hadamard (24)
+    python experiments.py --grid blur --workers 2      # GSNR y TSNR, desenfoque con ruido (24)
+    python experiments.py --grid forward --seeds 0 1 2 3 4   # con cinco semillas (40)
+    python experiments.py --grid main --methods all    # la tabla completa, con B1, B3 y T1 (117)
     python eval.py                                 # GSNR frente a TSNR sobre test: tablas, curvas e imágenes
     python eval.py --methods all                   # ... con todos los métodos (B1, B2, B3, T1)
 
 `eval.py` compara por defecto GSNR (`G`) con TSNR (`T2`, la ec. 2 con las tres
 cabezas), más `A⁺y` como referencia sin red; los demás métodos entrenados son
 variantes para aislar qué aporta cada pieza y entran con `--methods all`
-(igual que `experiments.py --methods G T2` entrena solo esos dos). Deja en
+(igual que `experiments.py` entrena por defecto solo esos dos). Deja en
 `docs/resultados/`:
 
 - `tabla_test.md`: NRMSE, PSNR, SSIM y el resto de métricas (media ±
-  desviación entre semillas) y la diferencia TSNR − GSNR pareada por semilla;
+  desviación entre semillas) y la diferencia TSNR − GSNR pareada por semilla,
+  con su veredicto: en cuántas semillas gana TSNR, el intervalo de confianza
+  del 95 % de la diferencia media de NRMSE (t de Student) y «TSNR mejor»,
+  «GSNR mejor» o «no se distinguen» según el intervalo deje fuera el cero o
+  no. Con tres semillas el intervalo mide 2,5 desviaciones a cada lado; con
+  cinco, 1,2 (`experiments.py --seeds 0 1 2 3 4` entrena solo las que falten);
 - `imagenes_<conjunto>.png`: la imagen de CIFAR-10 y la que se recupera de
   cada reconstrucción. El campo es `u = rot(ψ) + grad(φ)` con ψ la luminancia
   y φ la croma de la imagen, así que de un campo reconstruido se despejan otra

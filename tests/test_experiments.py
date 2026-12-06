@@ -19,6 +19,22 @@ def test_select_keeps_only_the_chosen_methods():
         ex.select(jobs, ["GSNR"])
 
 
+def test_more_seeds_extend_the_grid_without_touching_the_first_runs():
+    """Con más semillas la rejilla empieza por las mismas corridas y solo añade las nuevas."""
+    for name, grid in ex.GRIDS.items():
+        base, more = grid(), grid((0, 1, 2, 3, 4))
+        assert more[:len(base)] == base and len(more) * 3 == len(base) * 5
+        assert {o for _, over in more[len(base):] for o in over if o.startswith("train.seed=")} == {
+            "train.seed=3", "train.seed=4"}
+    assert len(ex.select(ex.forward_grid(range(5)), ["G", "T2"])) == 40
+
+
+def test_the_launcher_trains_gsnr_and_tsnr_by_default():
+    assert ex.DEFAULT_METHODS == ("G", "T2")
+    sizes = {name: len(ex.select(grid(), ex.DEFAULT_METHODS)) for name, grid in ex.GRIDS.items()}
+    assert sizes == {"main": 54, "forward": 24, "blur": 24}
+
+
 def test_grids_cover_the_forward_models_of_gsnr(tmp_path):
     jobs = {name: grid() for name, grid in ex.GRIDS.items()}
     assert {k: len(v) for k, v in jobs.items()} == {"main": 117, "forward": 42, "blur": 42}

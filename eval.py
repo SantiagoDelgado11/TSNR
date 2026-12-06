@@ -55,6 +55,12 @@ DEFAULT_METHODS = ("B0", "W", "G", "T2")
 LABELS = {"B0": "A⁺y", "W": "Wiener", "G": "GSNR", "T2": "TSNR"}     # nombre en tablas y figuras
 PAIR_TITLE = ("TSNR − GSNR, diferencia pareada por semilla (media ± desviación). "
               "TSNR gana si NRMSE < 0, PSNR > 0 y SSIM > 0")
+PAIR_NOTE = ("El veredicto sale del NRMSE: «mejor» solo si el intervalo de confianza del 95 % de la diferencia "
+             "media (t de Student sobre las semillas) no contiene el cero. Con una semilla no hay veredicto; "
+             "con tres el intervalo es ancho (2,5 desviaciones) y con cinco baja a 1,2.")
+# t de Student, cuantil 0,975, para 1..30 grados de libertad (más allá, la normal)
+T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
+        2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
 
 
 # --------------------------------------------------------------------------
@@ -219,12 +225,30 @@ def aggregate(rows):
     return table
 
 
-def paired_differences(rows, metric="nrmse", pairs=PAIRS):
-    """Diferencias pareadas por semilla (misma semilla = mismos datos de entrenamiento).
+def half_width(std, n):
+    """Semiancho del intervalo de confianza del 95 % de la media de n diferencias (t de Student)."""
+    if n < 2:
+        return math.inf
+    return (T975[n - 2] if n - 2 < len(T975) else 1.960) * std / math.sqrt(n)
 
-    -> {(kind, condition, n_train): {"A - B": (media, desviación, nº de pares)}};
-    negativa significa que A reconstruye mejor que B.
+
+def verdict(diffs, names=("TSNR", "GSNR")):
+    """Diferencias A - B de una métrica en la que menos es mejor -> (cuántas gana A, semiancho, veredicto).
+
+    A (o B) es «mejor» solo si el intervalo del 95 % de la diferencia media deja fuera el cero.
     """
+    mean, std = mean_std(diffs)
+    half = half_width(std, len(diffs))
+    wins = sum(d < 0 for d in diffs)
+    if len(diffs) < 2:
+        return wins, half, "una sola semilla: no se puede decidir"
+    if abs(mean) > half:
+        return wins, half, f"{names[0] if mean < 0 else names[1]} mejor"
+    return wins, half, "no se distinguen"
+
+
+def paired_values(rows, metric="nrmse", pairs=PAIRS):
+    """-> {(kind, condition, n_train): {"A - B": [diferencia de cada semilla]}}."""
     index = defaultdict(dict)
     for r in rows:
         if r["method"] not in FIXED:
@@ -235,9 +259,19 @@ def paired_differences(rows, metric="nrmse", pairs=PAIRS):
             other = index.get((kind, cond, n, b))
             seeds = sorted(set(by_seed) & set(other or {}))
             if method == a and seeds:
-                diffs = [by_seed[s] - other[s] for s in seeds]
-                out[(kind, cond, n)][f"{a} - {b}"] = (*mean_std(diffs), len(diffs))
+                out[(kind, cond, n)][f"{a} - {b}"] = [by_seed[s] - other[s] for s in seeds]
     return dict(out)
+
+
+def paired_differences(rows, metric="nrmse", pairs=PAIRS):
+    """Diferencias pareadas por semilla (misma semilla = mismos datos de entrenamiento).
+
+    -> {(kind, condition, n_train): {"A - B": (media, desviación, nº de pares)}};
+    negativa significa que A reconstruye mejor que B.
+    """
+    return {key: {name: (*mean_std(d), len(d)) for name, d in by_pair.items()}
+            for key, by_pair in paired_values(rows, metric, pairs).items()}
+
 
 
 # --------------------------------------------------------------------------
@@ -516,21 +550,30 @@ def plot_examples(out, report, split="test", device="cuda", count=3, fields=None
 
 
 def pair_table(rows, pair=MAIN_PAIR, metrics=None):
-    """Diferencia pareada por semilla entre los dos métodos de `pair`, en cada métrica de `metrics`."""
+    """Diferencia pareada por semilla entre los dos métodos de `pair`, en cada métrica de `metrics`,
+    y el veredicto por NRMSE: en cuántas semillas gana el primero, el intervalo del 95 % y quién es mejor."""
     name = f"{pair[0]} - {pair[1]}"
+    names = tuple(LABELS.get(m, m) for m in pair)
     by_metric = {m: paired_differences(rows, m, (pair,)) for m in (metrics or SUMMARIES)}
+    raw = paired_values(rows, "nrmse", (pair,))
     keys = _sorted_keys(next(iter(by_metric.values())))
     if not keys:
         return ""
-    lines = ["| Conjunto y condición | Campos | " + " | ".join(HEADERS[m] for m in by_metric) + " | Semillas |",
-             "|---|---|" + "---|" * (len(by_metric) + 1)]
+    lines = ["| Conjunto y condición | Campos | " + " | ".join(HEADERS[m] for m in by_metric)
+             + f" | Semillas | {names[0]} gana en | IC 95 % de NRMSE | Veredicto |",
+             "|---|---|" + "---|" * (len(by_metric) + 4)]
     for key in keys:
         kind, cond, n = key
         cells = []
         for m, diffs in by_metric.items():
             mean, std, pairs = diffs[key][name]
             cells.append(f"{mean:+.{DIGITS.get(m, 4)}f} ± {std:.{DIGITS.get(m, 4)}f}")
-        lines.append(f"| {KIND_LABELS[kind]} · {cond} | {n} | " + " | ".join(cells) + f" | {pairs} |")
+        d = raw[key][name]
+        wins, half, text = verdict(d, names)
+        center = mean_std(d)[0]
+        interval = "—" if math.isinf(half) else f"[{center - half:+.4f}, {center + half:+.4f}]"
+        lines.append(f"| {KIND_LABELS[kind]} · {cond} | {n} | " + " | ".join(cells)
+                     + f" | {pairs} | {wins} de {len(d)} | {interval} | {text} |")
     return "\n".join(lines) + "\n"
 
 
@@ -545,7 +588,7 @@ def write_report(out, report, split="test", device="cuda", figures=True, name="t
         f"\n# Resumen de {HEADERS[m]}\n\n{summary_table(table, m)}" for m in SUMMARIES)
     versus = pair_table(rows)
     if versus:
-        text += f"\n# {PAIR_TITLE}\n\n{versus}"
+        text += f"\n# {PAIR_TITLE}\n\n{versus}\n{PAIR_NOTE}\n"
     (report / f"{name}_{split}.md").write_text(text, encoding="utf-8", newline="\n")
     with open(report / f"{name}_{split}.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(rows, f, sort_keys=False, allow_unicode=True)
@@ -588,5 +631,5 @@ if __name__ == "__main__":
             better = "menos es mejor" if m == "nrmse" else "más es mejor"
             print(f"===== {HEADERS[m]} ({better}) =====\n\n{summary_table(table, m)}")
         if versus:
-            print(f"===== {PAIR_TITLE} =====\n\n{versus}")
+            print(f"===== {PAIR_TITLE} =====\n\n{versus}\n{PAIR_NOTE}\n")
         print("archivos:\n  " + "\n  ".join(str(f) for f in files))

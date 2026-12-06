@@ -557,8 +557,14 @@ def test_report_compares_gsnr_and_tsnr_by_default(tmp_path):
     value = lambda m, seed, k: next(r["metrics"][k] for r in rows if (r["method"], r["seed"]) == (m, seed))
     d = [value("T2", s, "psnr") - value("G", s, "psnr") for s in (0, 1)]
     mean, std = ev.mean_std(d)
-    assert f"| {mean:+.2f} ± {std:.2f} |" in versus and versus.strip().endswith("| 2 |") and versus in text
-    assert "| NRMSE | PSNR (dB) | SSIM | Semillas |" in versus
+    assert f"| {mean:+.2f} ± {std:.2f} |" in versus and versus in text and ev.PAIR_NOTE in text
+    assert "| NRMSE | PSNR (dB) | SSIM | Semillas | TSNR gana en | IC 95 % de NRMSE | Veredicto |" in versus
+    # el veredicto: semillas que gana TSNR, intervalo del 95 % de la diferencia de NRMSE y quién es mejor
+    e = [value("T2", s, "nrmse") - value("G", s, "nrmse") for s in (0, 1)]
+    wins, half, text_verdict = ev.verdict(e)
+    center = ev.mean_std(e)[0]
+    assert versus.strip().endswith(f"| 2 | {wins} de 2 | [{center - half:+.4f}, {center + half:+.4f}] | {text_verdict} |")
+    assert wins == sum(x < 0 for x in e) and text_verdict in ("TSNR mejor", "GSNR mejor", "no se distinguen")
     # figuras: la imagen recuperada (luminancia y croma), el campo, y su rotacional y divergencia
     assert all(f.exists() for f in files)
     assert {f.name for f in files} == {"tabla_val.md", "curvas_coupled.png", "imagenes_coupled.png",
@@ -568,3 +574,21 @@ def test_report_compares_gsnr_and_tsnr_by_default(tmp_path):
     everything, *_ = ev.write_report(tmp_path / "runs", tmp_path / "todo", "val", "cpu", figures=False,
                                      fields=fields, train_fields=train, methods=ev.ORDER)
     assert list(next(iter(everything.values()))) == ["B0", "W", "G", "B1", "B2", "T2"]
+
+
+def test_verdict_needs_an_interval_that_excludes_zero():
+    """«Mejor» solo cuando el intervalo del 95 % de la diferencia media deja fuera el cero."""
+    assert ev.verdict([-0.010, -0.012, -0.011]) == (3, pytest.approx(4.303 * 0.001 / 3 ** 0.5), "TSNR mejor")
+    assert ev.verdict([0.010, 0.012, 0.011])[::2] == (0, "GSNR mejor")
+    # gana las tres semillas, pero con una dispersión que no deja decidir
+    assert ev.verdict([-0.001, -0.020, -0.002])[::2] == (3, "no se distinguen")
+    assert ev.verdict([-0.004, 0.003, -0.001, 0.002, 0.000])[::2] == (2, "no se distinguen")
+    wins, half, text = ev.verdict([-0.05])
+    assert wins == 1 and half == float("inf") and "una sola semilla" in text
+    # el semiancho es t_{0.975, n-1} s / sqrt(n): 12.706 con dos semillas, la normal con muchas
+    assert ev.half_width(1.0, 2) == pytest.approx(12.706 / 2 ** 0.5)
+    assert ev.half_width(1.0, 5) == pytest.approx(2.776 / 5 ** 0.5)
+    assert ev.half_width(1.0, 31) == pytest.approx(2.042 / 31 ** 0.5)
+    assert ev.half_width(1.0, 100) == pytest.approx(1.960 / 10)
+    assert ev.verdict([-1.0, -1.4], names=("A", "B"))[2] == "no se distinguen"       # dos semillas: IC enorme
+    assert ev.verdict([-1.0, -1.01], names=("A", "B"))[2] == "A mejor"
