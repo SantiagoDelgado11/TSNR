@@ -41,11 +41,15 @@ from train import (ROOT, build_net, build_operator, evaluate, input_matters, loa
 
 ORDER = ("B0", "W", "G", "B1", "B2", "B3", "T1", "T2")      # referencias, GSNR, variantes sin Hodge, TSNR
 FIXED = ("B0", "W")       # sin entrenamiento: una fila por conjunto y condición de medida
-SHOWN = ("nrmse", "psnr", "ssim", "nrmse_null", "err_g", "err_c", "err_h", "grad_ratio", "div", "residual")
+# Junto al error global (NRMSE, PSNR, SSIM, RMSE) van siempre el del espacio nulo, el del rango y el de
+# cada componente de Hodge, entera (err) y dentro del espacio nulo (nulo): docs/TSNR_como_subir_rendimiento.md, §5
+SHOWN = ("nrmse", "psnr", "ssim", "rmse", "nrmse_null", "nrmse_range", "err_g", "err_c", "err_h",
+         "null_g", "null_c", "null_h", "grad_ratio", "div", "residual")
 SUMMARIES = ("nrmse", "psnr", "ssim")    # una tabla compacta por cada una
 DIGITS = {"psnr": 2}                     # decimales (4 en las demás)
-HEADERS = {"nrmse": "NRMSE", "nrmse_null": "NRMSE nulo", "nrmse_range": "NRMSE rango", "err_g": "err g",
-           "err_c": "err c", "err_h": "err h", "grad_ratio": "|Πg x̂|/|x̂|", "div": "div", "div_err": "err div",
+HEADERS = {"nrmse": "NRMSE", "rmse": "RMSE", "nrmse_null": "NRMSE nulo", "nrmse_range": "NRMSE rango",
+           "err_g": "err g", "err_c": "err c", "err_h": "err h",
+           "null_g": "nulo g", "null_c": "nulo c", "null_h": "nulo h", "grad_ratio": "|Πg x̂|/|x̂|", "div": "div", "div_err": "err div",
            "residual": "residuo", "psnr": "PSNR (dB)", "ssim": "SSIM"}
 KIND_LABELS = {"sol": "(a) solenoidal", "coupled": "(b) mixto acoplado", "indep": "(c) mixto independiente"}
 MAIN_PAIR = ("T2", "G")                  # la comparación del informe: TSNR frente a GSNR

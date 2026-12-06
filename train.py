@@ -320,18 +320,21 @@ def measure(op, x, noise_std=0.0, generator=None):
 
 
 @torch.no_grad()
-def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=100):
+def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=100,
+             device=None):
     """Métricas medias de `method` sobre los campos `x` (ruido fijo por semilla).
 
     El lote de 100 mantiene cada proceso cerca de 1,3 GB de GPU con la red de
     GSNR (C = 64); con lotes de evaluación mucho mayores, varias corridas en
-    paralelo dejan de caber en 8 GB."""
+    paralelo dejan de caber en 8 GB. `device`: si `x` no cabe en la GPU (el
+    test de CelebA a 128 x 128), se deja en la CPU y cada lote se mueve aquí."""
     if model is not None:
         model.eval()
-    gen = torch.Generator(device=x.device).manual_seed(noise_seed)
+    device = x.device if device is None else torch.device(device)
+    gen = torch.Generator(device=device).manual_seed(noise_seed)
     meter, loss, n = MetricMeter(), 0.0, 0
     for s in range(0, len(x), batch_size):
-        xb = as_signal(x[s:s + batch_size])
+        xb = as_signal(x[s:s + batch_size].to(device))
         y = measure(op, xb, noise_std, gen)
         x_hat = reconstruct(method, model, op, y)
         meter.update(signal_metrics(op, hodge, x_hat, xb, y))

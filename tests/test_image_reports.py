@@ -1,0 +1,153 @@
+"""Informes sobre imágenes: tabla por componentes, curva de pocos datos y cambio de resolución."""
+import pytest
+import torch
+import yaml
+
+import eval_images as ei
+import few_data as fd
+import resolution_shift as rs
+import train as tr
+from test_celeba import CONFIGS, FAST, toy_images
+from tsnr.metrics import IMAGE_NAMES
+
+TASK = "demosaic_64"
+
+
+def fields(n=16):
+    return {"train": toy_images(96, 1, n), "val": toy_images(32, 2, n)}
+
+
+def train(tmp_path, method="T2", *extra, task=TASK):
+    cfg = tr.load_config(CONFIGS / f"{task}.yaml", [f"method={method}", *FAST, "operator.noise_std=0.05",
+                                                    f"out={tmp_path.as_posix()}", *extra])
+    tr.fit(cfg, fields())
+    return cfg
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    """TSNR y GSNR con dos semillas, y TSNR con menos imágenes."""
+    out = tmp_path_factory.mktemp("celeba_runs")
+    for seed in (0, 1):
+        for method in ("T2", "G"):
+            train(out, method, f"train.seed={seed}")
+    train(out, "T2", "data.n_train=32")
+    return out
+
+
+def test_report_has_range_null_and_component_errors(runs, tmp_path):
+    test = {16: toy_images(40, 9)}
+    table, files = ei.write_report(runs, tmp_path, "test", "cpu", fields=test)
+    assert [f.name for f in files] == ["tabla_test.md", "tabla_test.yaml"] and all(f.exists() for f in files)
+    label = "demosaicing (Bayer) · 16 × 16 · ruido σ² = 0.0025"
+    assert set(table) == {(label, 32), (label, 96)}
+    full = table[(label, 96)]
+    assert list(full) == ["A⁺y", "GSNR (L₀ de 4 vecinos; p = 0.5; red C = 8, relleno zeros)",
+                          "TSNR (red C = 8, relleno zeros)"]                            # referencia, GSNR, TSNR
+    gsnr, tsnr = (full[k] for k in list(full)[1:])
+    assert gsnr["n"] == tsnr["n"] == 2 and tsnr["seeds"] == [0, 1] and full["A⁺y"]["n"] == 1
+    for entry in full.values():
+        assert set(IMAGE_NAMES) <= set(entry)
+        rmse, rng, null = (entry[k][0] for k in ("rmse", "rmse_range", "rmse_null"))
+        # por muestra rmse^2 = rango^2 + nulo^2; con las medias sobre el test, casi (no son aditivas)
+        assert abs(rmse ** 2 - rng ** 2 - null ** 2) < 0.05 * rmse ** 2 and rng > 0      # hay ruido: rango > 0
+    assert list(table[(label, 32)]) == ["A⁺y", list(full)[2]]                           # A⁺y en todos los tamaños
+    text = files[0].read_text(encoding="utf-8")
+    for column in ("PSNR (dB)", "SSIM", "RMSE", "RMSE rango", "RMSE nulo", "nulo c", "nulo h"):
+        assert column in text
+    assert "±" in text and "§0.1" in text
+    rows = yaml.safe_load(files[1].read_text(encoding="utf-8"))
+    assert len(rows) == 6 and sum(r["method"] == "B0" for r in rows) == 1
+    # las métricas quedan guardadas en cada corrida y se reutilizan
+    again, _ = ei.write_report(runs, tmp_path, "test", "cpu", fields={16: None})
+    assert again == table
+
+
+def test_evaluate_run_matches_validation(tmp_path):
+    cfg = train(tmp_path, "T2")
+    run = next(tmp_path.iterdir())
+    summary = yaml.safe_load((run / "summary.yaml").read_text(encoding="utf-8"))
+    m = ei.evaluate_run(run, "val", device="cpu", fields=fields()["val"])
+    assert abs(m["nrmse"] - summary["best_val"]["nrmse"]) < 1e-5 and m["n_params"] == summary["n_params"]
+    b0 = ei.evaluate_run(run, "val", "B0", "cpu", fields()["val"])
+    assert b0["n_params"] == 0 and abs(b0["nrmse_null"] - 1) < 1e-5
+    with pytest.raises(ValueError):
+        ei.evaluate_run(run, "val", "G", "cpu", fields()["val"])
+    assert ei.is_image_run(run) and ei.task(cfg).startswith("demosaicing (Bayer) · 16 × 16")
+
+
+def test_task_and_variant_labels():
+    label = lambda task, *extra: ei.task(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
+    assert label("sr4_128") == "super-resolución ×4 · 128 × 128 · ruido σ² = 0.05"
+    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.05 · 64 × 64"
+    assert label("cs_64").startswith("Hadamard 10% · 64 × 64")
+    name = lambda *extra: ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", list(extra)))
+    assert name() == "TSNR" and name("method=B1") == "Red de espacio nulo"
+    assert name("method=G") == "GSNR (L₀ de 4 vecinos; p = 0.5)"
+    assert name("method=G", "graph.neighbors=8", "gsnr.p=0.3") == "GSNR (L₀ de 8 vecinos; p = 0.3)"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml"), "B0") == "A⁺y"
+
+
+def test_few_data_grid_uses_nested_subsets_and_the_same_steps():
+    config = CONFIGS / "cs_64.yaml"
+    jobs = fd.jobs(config, ("G", "T2"), fd.SIZES, (0, 1))
+    assert fd.SIZES == (500, 1000, 2000, 5000, 10000) and len(jobs) == 2 * 5 * 2
+    cfgs = [tr.load_config(config, j) for j in jobs]
+    assert {c["data"]["n_train"] for c in cfgs} == set(fd.SIZES) and {c["method"] for c in cfgs} == {"G", "T2"}
+    # mismo presupuesto para todas: los pasos de 50 épocas con 10 000 imágenes
+    assert {tr.budget(c, c["data"]["n_train"]) for c in cfgs} == {(50 * 312, 312)}
+    assert len(set(fd.run_names(config, jobs))) == len(jobs)
+    by_epochs = [tr.load_config(config, j) for j in fd.jobs(config, ("T2",), (500, 10000), by_epochs=True)]
+    assert [tr.budget(c, c["data"]["n_train"])[0] for c in by_epochs] == [50 * 15, 50 * 312]
+    # subconjuntos anidados: cada tamaño contiene al anterior (misma semilla)
+    subsets = [set(tr.train_subset(10000, n, 0).tolist()) for n in fd.SIZES]
+    assert all(a < b for a, b in zip(subsets, subsets[1:])) and len(subsets[-1]) == 10000
+
+
+def test_few_data_curve_and_figure(tmp_path):
+    config, sizes = CONFIGS / f"{TASK}.yaml", (32, 96)
+    extra = [*FAST, "operator.noise_std=0.05", f"out={tmp_path.as_posix()}", "data.n_pool=96"]
+    jobs = fd.jobs(config, ("G", "T2"), sizes, (0,), extra)
+    assert len(fd.pending(config, jobs)) == 4
+    for job in jobs:
+        tr.fit(tr.load_config(config, job), fields())
+    assert fd.pending(config, jobs) == []
+    train(tmp_path, "B1")                                            # otra corrida de la carpeta: no entra
+    rows, files = fd.write_curve(config, jobs, tmp_path / "informe", "test", "cpu", fields={16: toy_images(40, 9)})
+    assert [f.name for f in files] == [f"pocos_datos_{TASK}.md", f"pocos_datos_{TASK}.yaml", f"pocos_datos_{TASK}.png"]
+    assert files[2].stat().st_size > 5000
+    assert {r["method"] for r in rows} == {"B0", "G", "T2"}
+    lines, reference = fd.curve(rows, "psnr")
+    assert {m for m, _ in lines} == {"G", "T2"} and list(reference) == ["A⁺y"]
+    assert all([p[0] for p in points] == [32, 96] for points in lines.values())
+
+
+def test_resolution_shift_reuses_the_weights_on_a_larger_grid(tmp_path):
+    train(tmp_path / "runs", "T2", "train.epochs=60", "train.eval_epochs=20", "operator.noise_std=0.0")
+    train(tmp_path / "runs", "G", "operator.noise_std=0.0")
+    tsnr, gsnr = sorted((tmp_path / "runs").iterdir(), key=lambda p: p.name.startswith("G"))
+    images = {16: toy_images(24, 5, 16), 32: toy_images(24, 5, 32)}
+    rows, files = rs.write_shift([tsnr, gsnr], 32, tmp_path / "informe", "test", "cpu", fields=images)
+    assert [r["where"] for r in rows] == ["nativa", "desplazada", "sin red", "nativa", "desplazada"]
+    native, shifted, reference = rows[0], rows[1], rows[2]
+    assert (native["size"], shifted["size"], reference["size"]) == (16, 32, 32)
+    assert set(IMAGE_NAMES) <= set(shifted["metrics"]) and shifted["metrics"]["residual"] < 0.2
+    assert abs(reference["metrics"]["nrmse_null"] - 1) < 1e-5
+    # los pesos de 16 x 16 siguen sirviendo a 32 x 32: peor que en su resolución, mejor que no rellenar nada
+    assert native["metrics"]["nrmse_null"] < shifted["metrics"]["nrmse_null"] < 0.6
+    text = files[0].read_text(encoding="utf-8")
+    assert "desplazada" in text and "| 32 |" in text
+    with pytest.raises(ValueError):
+        rs.shift_rows([tsnr], 20, device="cpu", fields={16: images[16], 20: toy_images(4, 1, 20)})   # 20 no es múltiplo de 8
+
+
+def test_dense_gsnr_cannot_change_resolution(tmp_path, monkeypatch):
+    """La S densa son autovectores de una matriz HW x HW: a otra malla hay que recalcularla, y a 128 no cabe."""
+    from tsnr.spectral import imagemodes
+    train(tmp_path / "runs", "G")
+    run = next((tmp_path / "runs").iterdir())
+    monkeypatch.setattr(imagemodes, "MAX_DENSE", 16 * 16)            # como 64 -> 128 con el límite real
+    rows = rs.shift_rows([run], 32, device="cpu", fields={16: toy_images(8, 5, 16), 32: toy_images(8, 5, 32)})
+    shifted = next(r for r in rows if r["where"] == "desplazada")
+    assert "error" in shifted and "GSNR-Chebyshev" in shifted["error"]
+    assert "no aplicable" in rs.markdown(rows, 32, "test")
