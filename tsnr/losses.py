@@ -69,6 +69,40 @@ class CoefficientLoss(nn.Module):
         return self.S.energy(self.S(x_hat - x)).mean() / n
 
 
+class FilteredLoss(nn.Module):
+    """mean(|P_N x_hat - F x|^2), con F = P_N h(T) P_N un filtro fijo (`ChebNullFilter`).
+
+    Es la pérdida de GSNR sin autovectores. Con x_hat = A^+ y + F G se tiene
+    P_N x_hat = F G, así que el error es F (G - x): el de predecir x visto a
+    través del filtro, igual que `CoefficientLoss` es S^T S (G - x). El
+    objetivo F x se calcula sin gradiente: el filtro no se entrena con esta
+    pérdida (con coeficientes aprendibles el objetivo se movería hacia F = 0;
+    para eso está `NullLoss`).
+    """
+
+    def __init__(self, op, filt):
+        super().__init__()
+        if getattr(filt, "learnable", False):
+            raise ValueError("FilteredLoss necesita un filtro fijo; con coeficientes aprendibles usa NullLoss")
+        self.op, self.filt = op, filt
+
+    def forward(self, x_hat, x):
+        with torch.no_grad():
+            target = self.filt(x)
+        return (self.op.null_proj(x_hat) - target).pow(2).mean()
+
+
+class NullLoss(nn.Module):
+    """mean(|P_N (x_hat - x)|^2): el error cuadrático medio de la parte nula, sin separar componentes."""
+
+    def __init__(self, op):
+        super().__init__()
+        self.op = op
+
+    def forward(self, x_hat, x):
+        return self.op.null_proj(x_hat - x).pow(2).mean()
+
+
 class SmoothReg(nn.Module):
     """reg = sum_{j in modes} mean(v_j * P_N h_j(T) P_N v_j), v_j = Pi_j x_hat.
 

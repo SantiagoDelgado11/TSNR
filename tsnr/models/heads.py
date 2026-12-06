@@ -10,6 +10,7 @@ Lo único que cambia entre métodos es cómo se usan esas tres salidas:
     TSNRNet       x_hat = A^+ y + sum_j P_N Pi_j G_j        (ec. 2, TSNRLayer)
     NullSpaceNet  x_hat = A^+ y + P_N G,   G = media de las tres salidas
     GSNRNet       x_hat = A^+ y + S^T S G, G = media de las tres salidas
+    GSNRChebNet   x_hat = A^+ y + P_N h(T) P_N G, lo mismo sin autovectores
 
 Promediar las tres salidas equivale a una sola cabeza 1x1 (la media de tres
 convoluciones 1x1 es una convolución 1x1), así que `NullSpaceNet` es la red de
@@ -32,6 +33,7 @@ Métodos de la tabla (`METHODS`):
     T1  TSNRNet con cabezas c, h (g apagada)
     T2  TSNRNet con cabezas g, c, h
     G   GSNRNet: línea base GSNR (predecir S x) con la S topológica
+    GC  GSNRChebNet: GSNR-Chebyshev, la S sustituida por un filtro polinomial sin matrices
 
 B0 (`A^+ y`) no tiene red. B2 no se entrena: usa los pesos de B1.
 """
@@ -39,11 +41,12 @@ from torch import nn
 
 from tsnr.layer import TSNRLayer
 from tsnr.models.unet import UNetLeon
+from tsnr.spectral.chebfilter import build_filter
 
 HEAD_MODES = ("g", "c", "h")
 SOLENOIDAL = ("c", "h")
-METHODS = ("B0", "B1", "B2", "B3", "T1", "T2", "G")
-TRAINED = ("B1", "B3", "T1", "T2", "G")
+METHODS = ("B0", "B1", "B2", "B3", "T1", "T2", "G", "GC")
+TRAINED = ("B1", "B3", "T1", "T2", "G", "GC")
 WEIGHTS_FROM = {"B2": "B1"}          # métodos que reutilizan los pesos de otro
 INPUTS = ("adjoint", "pinv")
 
@@ -83,10 +86,10 @@ class _HeadsNet(nn.Module):
 class TSNRNet(_HeadsNet):
     """x_hat = A^+ y + sum_{j in modes} P_N Pi_j G_j(x0)."""
 
-    def __init__(self, op, hodge, modes=None, **kw):
+    def __init__(self, op, hodge, modes=None, filters=None, **kw):
         kw.setdefault("head_modes", getattr(hodge, "modes", HEAD_MODES))
         super().__init__(op, **kw)
-        self.layer = TSNRLayer(op, hodge, modes)
+        self.layer = TSNRLayer(op, hodge, modes, filters)
 
     def forward(self, y):
         return self.layer(y, self.head_outputs(y))
@@ -131,11 +134,30 @@ class GSNRNet(_HeadsNet):
         return self.op.pinv(y) + self.S.project(self.single_head(y))
 
 
-def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros", net_input="adjoint", channels=2):
+class GSNRChebNet(_HeadsNet):
+    """GSNR-Chebyshev: x_hat = A^+ y + P_N h(T) P_N G(x0), T = P_N L P_N.
+
+    `filt` es un `ChebNullFilter`: hace el papel de S^T S sin autovectores ni
+    matrices, con el mismo coste que la capa de TSNR. Su salida está en ker A,
+    así que A x_hat = y igual que en los demás métodos.
+    """
+
+    def __init__(self, op, filt, **kw):
+        super().__init__(op, **kw)
+        self.filter = filt
+
+    def forward(self, y):
+        return self.op.pinv(y) + self.filter(self.single_head(y))
+
+
+def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros", net_input="adjoint", channels=2,
+                filt=None, head_filters=None):
     """Red del método `method` (uno de `TRAINED`, o B2, que es la red de B1).
 
     El número de cabezas es el de modos de `hodge` (tres con k = 1, dos con
     k = 0), igual en todos los métodos, y `channels` el de canales de la señal.
+    `filt`: filtro de GC (por defecto, el de calor sobre el laplaciano de
+    `hodge`). `head_filters`: dict {modo: filtro} para las cabezas de T1 y T2.
     """
     modes = tuple(getattr(hodge, "modes", HEAD_MODES))
     kw = {"base_channel": base_channel, "padding_mode": padding_mode, "net_input": net_input,
@@ -149,13 +171,15 @@ def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros"
     if method == "B3":
         return NullSpaceNet(op, hodge, project=SOLENOIDAL, **kw)
     if method == "T1":
-        return TSNRNet(op, hodge, modes=SOLENOIDAL, **kw)
+        return TSNRNet(op, hodge, modes=SOLENOIDAL, filters=head_filters, **kw)
     if method == "T2":
-        return TSNRNet(op, hodge, modes=modes, **kw)
+        return TSNRNet(op, hodge, modes=modes, filters=head_filters, **kw)
     if method == "G":
         if S is None:
             raise ValueError("el método G necesita la matriz S (SmoothNullModes o GraphNullModes)")
         return GSNRNet(op, S, **kw)
+    if method == "GC":
+        return GSNRChebNet(op, build_filter(op, hodge) if filt is None else filt, **kw)
     raise ValueError(f"método sin red o desconocido: {method!r}")
 
 

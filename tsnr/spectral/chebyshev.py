@@ -21,8 +21,15 @@ def cheb_coeffs(h, K, lmin=0.0, lmax=8.0):
 
 
 def cheb_apply(op, x, coeffs, lmin=0.0, lmax=8.0):
-    """Aplica h(T) x, con `op(v) = T v` simétrico de espectro en [lmin, lmax]."""
-    c = [float(v) for v in coeffs]
+    """Aplica h(T) x, con `op(v) = T v` simétrico de espectro en [lmin, lmax].
+
+    Si `coeffs` es un tensor que pide gradiente (coeficientes aprendibles), se
+    usan sus elementos como tensores y el resultado es diferenciable respecto a ellos.
+    """
+    if torch.is_tensor(coeffs) and coeffs.requires_grad:
+        c = list(coeffs.unbind())
+    else:
+        c = [float(v) for v in coeffs]
     a = 2.0 / (lmax - lmin)
     b = (lmax + lmin) / (lmax - lmin)
 

@@ -51,7 +51,7 @@ from tsnr.data import celeba
 from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.hodge.scalar import ScalarHodge
-from tsnr.losses import REG_MODES, CoefficientLoss, HodgeNullLoss, SmoothReg, TotalLoss
+from tsnr.losses import REG_MODES, CoefficientLoss, FilteredLoss, HodgeNullLoss, SmoothReg, TotalLoss
 from tsnr.metrics import MetricMeter, count_parameters, signal_metrics
 from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
 from tsnr.operators.blur import GaussianBlur
@@ -59,6 +59,7 @@ from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
 from tsnr.operators.sampling import PointSampling, bayer_mask, mosaic_mask, random_edge_mask
 from tsnr.operators.superres import Downsampling
+from tsnr.spectral import chebfilter
 from tsnr.spectral.graphmodes import BOUNDARIES, GraphNullModes
 from tsnr.spectral.imagemodes import ChannelNullModes
 from tsnr.spectral.nullmodes import SmoothNullModes
@@ -68,7 +69,7 @@ CONFIGS = ROOT / "configs"
 OPERATORS = ("blur", "sr", "mosaic", "cs", "kspace", "points")
 DATASETS = ("cifar", "celeba")
 IMAGE_OPERATORS = ("blur", "sr", "mosaic", "cs")       # los modelos directos de GSNR, sobre imágenes
-IMAGE_METHODS = ("B1", "T2", "G")                      # con k=0 no hay cabeza gradiente que apagar (B3, T1)
+IMAGE_METHODS = ("B1", "T2", "G", "GC")                # con k=0 no hay cabeza gradiente que apagar (B3, T1)
 # Valor que tenían, cuando aún no existían como opción, las claves que hoy
 # tienen otro valor por defecto: así se leen las corridas guardadas antes.
 LEGACY = {"operator": {"type": "kspace"}, "model": {"input": "pinv"}}
@@ -128,7 +129,13 @@ def validate(cfg):
         raise ValueError(f"entrada de la red desconocida: {cfg['model']['input']!r} (opciones: {INPUTS})")
     if cfg["operator"]["noise_std"] < 0:
         raise ValueError(f"noise_std no puede ser negativo: {cfg['operator']['noise_std']!r}")
-    d, t = cfg["data"], cfg["train"]
+    d, t, ch = cfg["data"], cfg["train"], cfg["cheb"]
+    if ch["filter"] not in chebfilter.FILTERS:
+        raise ValueError(f"filtro desconocido: {ch['filter']!r} (opciones: {chebfilter.FILTERS})")
+    if ch["laplacian"] not in chebfilter.LAPLACIANS:
+        raise ValueError(f"laplaciano desconocido: {ch['laplacian']!r} (opciones: {chebfilter.LAPLACIANS})")
+    if int(ch["degree"]) != ch["degree"] or ch["degree"] < 1:
+        raise ValueError(f"cheb.degree debe ser un entero positivo: {ch['degree']!r}")
     if d["dataset"] not in DATASETS:
         raise ValueError(f"conjunto de datos desconocido: {d['dataset']!r} (opciones: {DATASETS})")
     if d["dataset"] == "celeba":
@@ -297,10 +304,22 @@ def build_image_operator(cfg, device):
     return op.to(device), hodge.to(device), None if S is None else S.to(device)
 
 
+def build_filter(cfg, op, hodge, learnable=False):
+    """Filtro de Chebyshev de `cheb`: F = P_N h(T) P_N sobre el laplaciano de `hodge` o la identidad."""
+    c = cfg["cheb"]
+    return chebfilter.build_filter(op, hodge, c["laplacian"], c["filter"], c["tau"], c["cutoff"], c["width"],
+                                   c["degree"], learnable)
+
+
 def build_loss(cfg, op, hodge, S=None):
     lo = cfg["loss"]
     weights = {j: w for j, w in lo["weights"].items() if j in hodge.modes}      # con k=0 no hay modo g
-    data = CoefficientLoss(S) if cfg["method"] == "G" else HodgeNullLoss(op, hodge, weights)
+    if cfg["method"] == "G":
+        data = CoefficientLoss(S)
+    elif cfg["method"] == "GC":                     # el análogo sin autovectores: error visto a través del filtro
+        data = FilteredLoss(op, build_filter(cfg, op, hodge))
+    else:
+        data = HodgeNullLoss(op, hodge, weights)
     reg = None
     if lo["lam"]:
         reg = SmoothReg(op, hodge, lo["tau"], modes=tuple(j for j in REG_MODES if j in hodge.modes),
@@ -311,7 +330,9 @@ def build_loss(cfg, op, hodge, S=None):
 def build_net(cfg, op, hodge, S=None):
     """Red del método de `cfg`, con el ancho, el relleno y la entrada configurados."""
     m = cfg["model"]
-    return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"], channels(cfg))
+    filt = build_filter(cfg, op, hodge) if cfg["method"] == "GC" else None
+    return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"], channels(cfg),
+                       filt=filt)
 
 
 def measure(op, x, noise_std=0.0, generator=None):
@@ -438,6 +459,8 @@ def run_name(cfg):
             parts += graph_tag(cfg)
         elif o["type"] not in ("blur", "kspace") and cfg["gsnr"]["graph"] != "periodic":
             parts.append(cfg["gsnr"]["graph"])
+    if cfg["method"] == "GC":
+        parts += [cheb_tag(cfg), *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] == "graph" else [])]
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
     return "_".join(parts + [f"seed{t['seed']}"])
@@ -447,6 +470,13 @@ def graph_tag(cfg):
     """Partes del nombre que identifican el grafo de L_0 (k=0) cuando no es el de por defecto."""
     g = cfg["graph"]
     return (["8nn"] if g["neighbors"] == 8 else []) + (["periodic"] if g["boundary"] == "periodic" else [])
+
+
+def cheb_tag(cfg):
+    """Parte del nombre que identifica el filtro de Chebyshev: forma, parámetro, grado y laplaciano."""
+    c = cfg["cheb"]
+    shape = {"heat": f"heat{c['tau']}", "step": f"step{c['cutoff']}w{c['width']}", "identity": "id"}[c["filter"]]
+    return f"cheb{shape}d{c['degree']}" + ("LI" if c["laplacian"] == "identity" else "")
 
 
 def run_dir(cfg):

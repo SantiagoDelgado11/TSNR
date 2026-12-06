@@ -39,7 +39,7 @@ from tsnr.spectral.wiener import WienerFilter, cross_spectrum
 from train import (ROOT, build_net, build_operator, evaluate, input_matters, load_fields, measure, operator_tag,
                    pick_device, read_run_config)
 
-ORDER = ("B0", "W", "G", "B1", "B2", "B3", "T1", "T2")      # referencias, GSNR, variantes sin Hodge, TSNR
+ORDER = ("B0", "W", "G", "GC", "B1", "B2", "B3", "T1", "T2")      # referencias, GSNR, variantes sin Hodge, TSNR
 FIXED = ("B0", "W")       # sin entrenamiento: una fila por conjunto y condición de medida
 # Junto al error global (NRMSE, PSNR, SSIM, RMSE) van siempre el del espacio nulo, el del rango y el de
 # cada componente de Hodge, entera (err) y dentro del espacio nulo (nulo): docs/TSNR_como_subir_rendimiento.md, §5
@@ -56,7 +56,7 @@ MAIN_PAIR = ("T2", "G")                  # la comparación del informe: TSNR fre
 PAIRS = (MAIN_PAIR, ("T1", "B2"), ("T1", "B3"), ("T2", "B1"), ("T2", "T1"), ("G", "B1"))
 # Lo que se enseña por defecto: las dos referencias sin red y los dos métodos que se comparan.
 DEFAULT_METHODS = ("B0", "W", "G", "T2")
-LABELS = {"B0": "A⁺y", "W": "Wiener", "G": "GSNR", "T2": "TSNR"}     # nombre en tablas y figuras
+LABELS = {"B0": "A⁺y", "W": "Wiener", "G": "GSNR", "GC": "GSNR-Chebyshev", "T2": "TSNR"}     # nombre en tablas y figuras
 PAIR_TITLE = ("TSNR − GSNR, diferencia pareada por semilla (media ± desviación). "
               "TSNR gana si NRMSE < 0, PSNR > 0 y SSIM > 0")
 PAIR_NOTE = ("El veredicto sale del NRMSE: «mejor» solo si el intervalo de confianza del 95 % de la diferencia "

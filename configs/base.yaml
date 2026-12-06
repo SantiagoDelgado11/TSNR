@@ -4,7 +4,7 @@
 # El modelo directo (operator) y la red (model) son los de GSNR; la
 # reconstrucción es la de TSNR: x_hat = A^+ y + sum_j P_N Pi_j G_j(A^T y).
 
-method: T2            # B1 | B3 | T1 | T2 | G   (B0 y B2 no se entrenan: ver eval.py)
+method: T2            # B1 | B3 | T1 | T2 | G | GC   (B0 y B2 no se entrenan: ver eval.py)
 
 data:
   dataset: cifar      # cifar: campos (k=1) de CIFAR-10 en el toro | celeba: imágenes RGB (k=0); ver configs/celeba/
@@ -48,6 +48,15 @@ gsnr:                 # solo para el método G
   p: 0.6              # fracción de modos nulos en S (se elige con coverage.py)
   modes: auto         # blur y kspace: auto = c en datos solenoidales, gc en mixtos
   graph: periodic     # sr/mosaic/cs/points: grafo de 4 vecinos periodic (toro) | open (con bordes, como GSNR)
+
+cheb:                 # filtro polinomial sin matrices F = P_N h(T) P_N, T = P_N L P_N.
+                      # Es la S de GSNR sin autovectores (method: GC, GSNR-Chebyshev)
+  laplacian: graph    # graph: L de la descomposición (L_0 del grafo en imágenes, L_1 en el toro) | identity: L = I
+  filter: heat        # heat: exp(-tau l) | step: escalón suavizado en `cutoff` | identity: h = 1
+  tau: 0.5            # heat
+  cutoff: 2.0         # step: autovalor de corte (el espectro de L está en [0, 8], o [0, 12] con 8 vecinos)
+  width: 0.5          # step: anchura de la transición
+  degree: 20          # grado del polinomio de Chebyshev (productos por T en cada aplicación)
 
 graph:                # solo k=0 (imágenes): el grafo de L_0, para la S de GSNR y los filtros de Chebyshev
   neighbors: 4        # 4 | 8 vecinos (grid_4nn / grid_8nn de GSNR)

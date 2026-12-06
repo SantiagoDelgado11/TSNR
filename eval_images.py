@@ -70,12 +70,20 @@ def graph_note(cfg):
     return f"L₀ de {g['neighbors']} vecinos" + (", periódico" if g["boundary"] == "periodic" else "")
 
 
+def filter_note(cfg):
+    c = cfg["cheb"]
+    shape = {"heat": f"calor τ = {c['tau']:g}", "step": f"escalón en {c['cutoff']:g}", "identity": "h = 1"}[c["filter"]]
+    return f"{shape}, grado {c['degree']}"
+
+
 def variant(cfg, method=None):
     """Nombre de la fila: el método y lo que lo distingue de otra corrida de la misma tarea."""
     method = method or cfg["method"]
     notes = []
     if method == "G":
         notes += [graph_note(cfg), f"p = {cfg['gsnr']['p']:g}"]
+    if method == "GC":
+        notes += ["L = I" if cfg["cheb"]["laplacian"] == "identity" else graph_note(cfg), filter_note(cfg)]
     if method != REFERENCE and (cfg["model"]["base_channel"] != 64 or cfg["model"]["padding"] != "zeros"):
         notes.append(f"red C = {cfg['model']['base_channel']}, relleno {cfg['model']['padding']}")
     return LABELS.get(method, method) + (f" ({'; '.join(notes)})" if notes else "")
