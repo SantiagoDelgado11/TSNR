@@ -702,7 +702,8 @@ def fit(cfg, fields=None, resume=False):
     bar.close()
 
     best = next(h for h in history if h["step"] == state["best_step"])
-    summary = {"run": out.name, "method": cfg["method"], "kind": cfg["data"]["kind"],
+    summary = {"run": out.name, "method": cfg["method"],
+               "kind": cfg["data"]["dataset"] if is_image(cfg) else cfg["data"]["kind"],
                "n_train": int(len(subset)), "seed": t["seed"], "n_params": n_params,
                "steps_budget": total, "steps_run": history[-1]["step"], "stopped_early": stopped,
                "best_step": state["best_step"], "seconds": history[-1]["seconds"],
