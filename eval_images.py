@@ -84,6 +84,8 @@ def variant(cfg, method=None):
         notes += [graph_note(cfg), f"p = {cfg['gsnr']['p']:g}"]
     if method == "GC":
         notes += ["L = I" if cfg["cheb"]["laplacian"] == "identity" else graph_note(cfg), filter_note(cfg)]
+    if method != REFERENCE and cfg["loss"]["weighting"] != "fixed":
+        notes.append({"variance": "pesos por varianza", "uncertainty": "pesos por incertidumbre"}[cfg["loss"]["weighting"]])
     if method != REFERENCE and (cfg["model"]["base_channel"] != 64 or cfg["model"]["padding"] != "zeros"):
         notes.append(f"red C = {cfg['model']['base_channel']}, relleno {cfg['model']['padding']}")
     return LABELS.get(method, method) + (f" ({'; '.join(notes)})" if notes else "")

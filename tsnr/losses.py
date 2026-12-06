@@ -21,6 +21,7 @@ from tsnr.spectral.chebyshev import cheb_apply, cheb_coeffs
 
 MODES = ("g", "c", "h")
 REG_MODES = ("g", "c")
+WEIGHTINGS = ("fixed", "variance", "uncertainty")
 
 
 def exp_filter(tau):
@@ -28,21 +29,86 @@ def exp_filter(tau):
     return lambda lam: 1.0 - torch.exp(-tau * lam)
 
 
+@torch.no_grad()
+def component_variances(op, hodge, x):
+    """-> {j: mean(|P_N Pi_j P_N x|^2)}: la energía de cada componente de Hodge de la parte nula de `x`.
+
+    Es lo que vale el término j de `HodgeNullLoss` cuando no se corrige nada
+    (x_hat = A^+ y, error -P_N x): la escala natural de ese término. Si P_N y
+    Pi_j conmutan es mean(|P_N Pi_j x|^2).
+    """
+    parts = hodge.split(op.null_proj(x))
+    return {j: float(op.null_proj(parts[j]).pow(2).mean()) for j in hodge.modes}
+
+
 class HodgeNullLoss(nn.Module):
     """sum_j w_j * mean(|P_N Pi_j (x_hat - x)|^2), media sobre todas las entradas.
 
     Si P_N y los Pi_j conmutan (operador compatible) y w_j = 1, es el error
     cuadrático medio de la parte nula.
+
+    `weighting` adapta los pesos para que una componente con poca energía (la
+    armónica) no quede ignorada frente a las grandes
+    (docs/TSNR_como_subir_rendimiento.md, §7):
+
+        "fixed"        los w_j tal cual (por defecto)
+        "variance"     cada término dividido por la varianza de su componente en
+                       los datos, mean(|P_N Pi_j P_N x|^2) (lo que vale el término
+                       sin corregir nada): pasa a ser un error relativo. Hay que dar esas varianzas con `set_variances`
+                       antes de usarla. Se reescala para que la suma de los
+                       términos conserve su tamaño: w_j * media(var) / var_j. Una
+                       componente sin energía en los datos (la gradiente en
+                       campos solenoidales, la armónica cuando A mide la media)
+                       no se puede normalizar y se queda con su w_j.
+        "uncertainty"  incertidumbre homocedástica (Kendall et al., 2018): un
+                       s_j = log sigma_j^2 aprendible por componente,
+                       w_j * (exp(-s_j) * L_j + s_j) / 2. Los s_j son parámetros
+                       de la pérdida y van al optimizador con los de la red.
     """
 
-    def __init__(self, op, hodge, weights=None):
+    def __init__(self, op, hodge, weights=None, weighting="fixed"):
         super().__init__()
+        if weighting not in WEIGHTINGS:
+            raise ValueError(f"ponderación desconocida: {weighting!r} (opciones: {WEIGHTINGS})")
+        self.weighting = weighting
         self.modes = tuple(getattr(hodge, "modes", MODES))       # (g, c, h) con k = 1; (c, h) con k = 0
         weights = {j: 1.0 for j in self.modes} if weights is None else dict(weights)
         if set(weights) - set(self.modes):
             raise ValueError(f"pesos de modos desconocidos: {sorted(set(weights) - set(self.modes))}")
         self.op, self.hodge = op, hodge
         self.weights = {j: float(weights.get(j, 0.0)) for j in self.modes}
+        self.active = tuple(j for j in self.modes if self.weights[j] != 0)
+        self.register_buffer("scale", torch.ones(len(self.active)))
+        self.variances = None
+        if weighting == "uncertainty":
+            self.log_var = nn.Parameter(torch.zeros(len(self.active)))
+
+    def set_variances(self, variances, floor=1e-8):
+        """Fija la normalización de "variance" con {j: varianza de la componente j en los datos}.
+
+        Las componentes con menos de `floor` veces la varianza mayor se tratan
+        como vacías: no se normalizan.
+        """
+        values = [float(variances[j]) for j in self.active]
+        if not values or max(values) <= 0:
+            raise ValueError("todas las componentes tienen varianza nula: no hay nada que normalizar")
+        live = [v for v in values if v > floor * max(values)]
+        mean = sum(live) / len(live)
+        scale = [mean / v if v > floor * max(values) else 1.0 for v in values]
+        self.scale.copy_(torch.tensor(scale, dtype=self.scale.dtype))
+        self.variances = dict(zip(self.active, values))
+
+    def effective_weights(self):
+        """-> {j: peso que multiplica hoy a mean(|P_N Pi_j e|^2)} (para informes)."""
+        out = {}
+        for i, j in enumerate(self.active):
+            w = self.weights[j]
+            if self.weighting == "variance":
+                w *= float(self.scale[i])
+            elif self.weighting == "uncertainty":
+                w *= 0.5 * float(torch.exp(-self.log_var[i]))
+            out[j] = w
+        return out
 
     def components(self, x_hat, x):
         """-> {j: mean(|P_N Pi_j (x_hat - x)|^2)} de los modos con peso no nulo."""
@@ -50,7 +116,15 @@ class HodgeNullLoss(nn.Module):
         return {j: self.op.null_proj(parts[j]).pow(2).mean() for j in self.modes if self.weights[j] != 0}
 
     def forward(self, x_hat, x):
-        return sum(self.weights[j] * v for j, v in self.components(x_hat, x).items())
+        comps = self.components(x_hat, x)
+        if self.weighting == "fixed":
+            return sum(self.weights[j] * v for j, v in comps.items())
+        if self.weighting == "variance":
+            if self.variances is None:
+                raise RuntimeError("la ponderación por varianza necesita `set_variances` antes de usarse")
+            return sum(self.weights[j] * self.scale[i] * comps[j] for i, j in enumerate(self.active))
+        return sum(self.weights[j] * 0.5 * (torch.exp(-self.log_var[i]) * comps[j] + self.log_var[i])
+                   for i, j in enumerate(self.active))
 
 
 class CoefficientLoss(nn.Module):

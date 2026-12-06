@@ -51,7 +51,8 @@ from tsnr.data import celeba
 from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.hodge.scalar import ScalarHodge
-from tsnr.losses import REG_MODES, CoefficientLoss, FilteredLoss, HodgeNullLoss, SmoothReg, TotalLoss
+from tsnr.losses import (REG_MODES, WEIGHTINGS, CoefficientLoss, FilteredLoss, HodgeNullLoss, SmoothReg, TotalLoss,
+                         component_variances)
 from tsnr.metrics import MetricMeter, count_parameters, signal_metrics
 from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
 from tsnr.operators.blur import GaussianBlur
@@ -136,6 +137,11 @@ def validate(cfg):
         raise ValueError(f"laplaciano desconocido: {ch['laplacian']!r} (opciones: {chebfilter.LAPLACIANS})")
     if int(ch["degree"]) != ch["degree"] or ch["degree"] < 1:
         raise ValueError(f"cheb.degree debe ser un entero positivo: {ch['degree']!r}")
+    if cfg["loss"]["weighting"] not in WEIGHTINGS:
+        raise ValueError(f"ponderación desconocida: {cfg['loss']['weighting']!r} (opciones: {WEIGHTINGS})")
+    if cfg["loss"]["weighting"] != "fixed" and cfg["method"] in ("G", "GC"):
+        raise ValueError(f"loss.weighting pondera las componentes de Hodge de la pérdida, y el método "
+                         f"{cfg['method']} no la separa en componentes")
     if d["dataset"] not in DATASETS:
         raise ValueError(f"conjunto de datos desconocido: {d['dataset']!r} (opciones: {DATASETS})")
     if d["dataset"] == "celeba":
@@ -319,12 +325,30 @@ def build_loss(cfg, op, hodge, S=None):
     elif cfg["method"] == "GC":                     # el análogo sin autovectores: error visto a través del filtro
         data = FilteredLoss(op, build_filter(cfg, op, hodge))
     else:
-        data = HodgeNullLoss(op, hodge, weights)
+        data = HodgeNullLoss(op, hodge, weights, lo["weighting"])
     reg = None
     if lo["lam"]:
         reg = SmoothReg(op, hodge, lo["tau"], modes=tuple(j for j in REG_MODES if j in hodge.modes),
                         degree=lo["cheb_degree"], lmax=hodge.lmax)
     return TotalLoss(data, reg, lo["lam"])
+
+
+@torch.no_grad()
+def fit_loss_weights(criterion, op, hodge, x, subset, limit=2048, batch_size=256):
+    """Con `loss.weighting: variance`, mide en (hasta `limit`) señales del subconjunto de entrenamiento la
+    varianza de cada componente y se la da a la pérdida. Depende solo de los datos y de la semilla del
+    subconjunto: al reanudar sale lo mismo. Con otra ponderación no hace nada."""
+    data = criterion.data
+    if getattr(data, "weighting", "fixed") != "variance":
+        return None
+    index = subset.sort().values[:limit].to(x.device)
+    sums = {j: 0.0 for j in hodge.modes}
+    for s in range(0, len(index), batch_size):
+        xb = as_signal(x[index[s:s + batch_size]])
+        for j, v in component_variances(op, hodge, xb).items():
+            sums[j] += v * len(xb)
+    data.set_variances({j: v / len(index) for j, v in sums.items()})
+    return data.variances
 
 
 def build_net(cfg, op, hodge, S=None):
@@ -463,6 +487,8 @@ def run_name(cfg):
         parts += [cheb_tag(cfg), *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] == "graph" else [])]
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
+    if cfg["loss"]["weighting"] != "fixed":
+        parts.append({"variance": "wvar", "uncertainty": "wunc"}[cfg["loss"]["weighting"]])
     return "_".join(parts + [f"seed{t['seed']}"])
 
 
@@ -496,7 +522,8 @@ def save_curves(path, history, title):
     fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))
     axs[0].plot(steps, [h["train_loss"] for h in history], label="entrenamiento")
     axs[0].plot(steps, [h["val_loss"] for h in history], label="validación")
-    axs[0].set(xlabel="paso", ylabel="pérdida", yscale="log", title="Pérdida")
+    positive = all(h["train_loss"] > 0 and h["val_loss"] > 0 for h in history)      # con incertidumbre puede ser < 0
+    axs[0].set(xlabel="paso", ylabel="pérdida", yscale="log" if positive else "symlog", title="Pérdida")
     axs[1].plot(steps, [h["val_nrmse"] for h in history], label="total")
     axs[1].plot(steps, [h["val_nrmse_null"] for h in history], label="espacio nulo")
     best = min(history, key=lambda h: h["val_nrmse"])
@@ -551,8 +578,11 @@ def fit(cfg, fields=None, resume=False):
 
     op, hodge, S = build_operator(cfg, device)
     model = build_net(cfg, op, hodge, S).to(device)
-    criterion = build_loss(cfg, op, hodge, S)
-    optimizer = torch.optim.Adam(model.parameters(), lr=t["lr"], fused=device.type == "cuda")
+    criterion = build_loss(cfg, op, hodge, S).to(device)
+    variances = fit_loss_weights(criterion, op, hodge, x_train, subset)
+    # los parámetros de la pérdida (pesos por incertidumbre) se entrenan con los de la red; por defecto no hay
+    optimizer = torch.optim.Adam([*model.parameters(), *criterion.parameters()], lr=t["lr"],
+                                 fused=device.type == "cuda")
     noise = cfg["operator"]["noise_std"]
     sampler = BatchSampler(subset, t["batch_size"], t["seed"])
     noise_gen = torch.Generator(device=device).manual_seed(t["seed"])
@@ -565,6 +595,7 @@ def fit(cfg, fields=None, resume=False):
         if not _same_experiment(ckpt["config"], cfg):
             raise ValueError(f"{out} contiene un punto de control con otra configuración")
         model.load_state_dict(ckpt["model"])
+        criterion.load_state_dict(ckpt.get("criterion", criterion.state_dict()))
         optimizer.load_state_dict(ckpt["optimizer"])
         sampler.load_state_dict(ckpt["sampler"])
         noise_gen.set_state(ckpt["noise_gen"].cpu())
@@ -615,7 +646,8 @@ def fit(cfg, fields=None, resume=False):
             f"por componente {parts}) | PSNR {val['psnr']:.2f} dB | SSIM {val['ssim']:.4f}{' *' if improved else ''}")
         bar.set_postfix_str(f"NRMSE val {val['nrmse']:.4f}, mejor {state['best_val']:.4f}")
         state.update(step=step, seconds=time.time() - t0, running=0.0)
-        torch.save({"config": cfg, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+        torch.save({"config": cfg, "model": model.state_dict(), "criterion": criterion.state_dict(),
+                    "optimizer": optimizer.state_dict(),
                     "sampler": sampler.state_dict(), "noise_gen": noise_gen.get_state(), "state": state},
                    out / "last.pt")
         with open(out / "history.yaml", "w", encoding="utf-8") as f:
@@ -633,6 +665,10 @@ def fit(cfg, fields=None, resume=False):
                "best_step": state["best_step"], "seconds": history[-1]["seconds"],
                "best_val": {k[4:]: v for k, v in best.items() if k.startswith("val_")},
                "final_val": {k[4:]: v for k, v in history[-1].items() if k.startswith("val_")}}
+    if hasattr(criterion.data, "effective_weights"):         # pesos con los que terminó cada componente
+        summary["loss_weights"] = criterion.data.effective_weights()
+        if variances is not None:
+            summary["component_variances"] = variances
     save_curves(out / "curves.png", history, out.name)
     with open(out / "summary.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(summary, f, sort_keys=False)

@@ -40,6 +40,8 @@ model:                # la red de GSNR
 
 loss:
   weights: {g: 1.0, c: 1.0, h: 1.0}
+  weighting: fixed    # fixed | variance (cada término entre la varianza de su componente) |
+                      # uncertainty (incertidumbre homocedástica: un log sigma_j^2 aprendible por componente)
   lam: 0.0            # peso del regularizador h(T); 0 = apagado
   tau: 1.0            # h(l) = 1 - exp(-tau * l)
   cheb_degree: 30
