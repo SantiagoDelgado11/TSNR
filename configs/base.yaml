@@ -59,6 +59,10 @@ cheb:                 # filtro polinomial sin matrices F = P_N h(T) P_N, T = P_N
   cutoff: 2.0         # step: autovalor de corte (el espectro de L está en [0, 8], o [0, 12] con 8 vecinos)
   width: 0.5          # step: anchura de la transición
   degree: 20          # grado del polinomio de Chebyshev (productos por T en cada aplicación)
+  heads: false        # T1 y T2: un filtro h_j(T) en la salida de cada cabeza no armónica,
+                      #          x_hat = A^+ y + sum_j P_N h_j(T) P_N Pi_j G_j   (false = la ec. 2 tal cual)
+  learnable: false    # coeficientes de Chebyshev aprendibles: la forma de h (GC) o de cada h_j (con heads)
+                      # se entrena con la red, partiendo de `filter`
 
 graph:                # solo k=0 (imágenes): el grafo de L_0, para la S de GSNR y los filtros de Chebyshev
   neighbors: 4        # 4 | 8 vecinos (grid_4nn / grid_8nn de GSNR)

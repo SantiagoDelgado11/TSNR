@@ -73,7 +73,7 @@ def graph_note(cfg):
 def filter_note(cfg):
     c = cfg["cheb"]
     shape = {"heat": f"calor τ = {c['tau']:g}", "step": f"escalón en {c['cutoff']:g}", "identity": "h = 1"}[c["filter"]]
-    return f"{shape}, grado {c['degree']}"
+    return f"{shape}, grado {c['degree']}" + (", coeficientes aprendidos" if c["learnable"] else "")
 
 
 def variant(cfg, method=None):
@@ -84,6 +84,8 @@ def variant(cfg, method=None):
         notes += [graph_note(cfg), f"p = {cfg['gsnr']['p']:g}"]
     if method == "GC":
         notes += ["L = I" if cfg["cheb"]["laplacian"] == "identity" else graph_note(cfg), filter_note(cfg)]
+    if method in tr.FILTERED_HEADS and cfg["cheb"]["heads"]:
+        notes.append(f"filtro h_j(T) por cabeza: {filter_note(cfg)}")
     if method != REFERENCE and cfg["loss"]["weighting"] != "fixed":
         notes.append({"variance": "pesos por varianza", "uncertainty": "pesos por incertidumbre"}[cfg["loss"]["weighting"]])
     if method != REFERENCE and (cfg["model"]["base_channel"] != 64 or cfg["model"]["padding"] != "zeros"):

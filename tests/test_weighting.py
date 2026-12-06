@@ -78,7 +78,7 @@ def test_uncertainty_weighting_learns_one_log_variance_per_component(image_setup
     loss = HodgeNullLoss(op, hodge, weighting="uncertainty").double()
     assert [n for n, _ in loss.named_parameters()] == ["log_var"] and loss.log_var.shape == (2,)
     comps = {j: float(v) for j, v in loss.components(x_hat, x).items()}
-    assert abs(float(loss(x_hat, x)) - 0.5 * (comps["c"] + comps["h"])) < 1e-12        # s_j = 0 al empezar
+    assert abs(float(loss(x_hat, x).detach()) - 0.5 * (comps["c"] + comps["h"])) < 1e-12    # s_j = 0 al empezar
     assert loss.effective_weights() == {"c": 0.5, "h": 0.5}
     loss(x_hat, x).backward()
     assert loss.log_var.grad.abs().min() > 0

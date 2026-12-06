@@ -51,10 +51,10 @@ from tsnr.data import celeba
 from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
 from tsnr.hodge.scalar import ScalarHodge
-from tsnr.losses import (REG_MODES, WEIGHTINGS, CoefficientLoss, FilteredLoss, HodgeNullLoss, SmoothReg, TotalLoss,
-                         component_variances)
+from tsnr.losses import (REG_MODES, WEIGHTINGS, CoefficientLoss, FilteredLoss, HodgeNullLoss, NullLoss, SmoothReg,
+                         TotalLoss, component_variances)
 from tsnr.metrics import MetricMeter, count_parameters, signal_metrics
-from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
+from tsnr.models.heads import INPUTS, SOLENOIDAL, TRAINED, build_model, reconstruct
 from tsnr.operators.blur import GaussianBlur
 from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
@@ -70,6 +70,7 @@ CONFIGS = ROOT / "configs"
 OPERATORS = ("blur", "sr", "mosaic", "cs", "kspace", "points")
 DATASETS = ("cifar", "celeba")
 IMAGE_OPERATORS = ("blur", "sr", "mosaic", "cs")       # los modelos directos de GSNR, sobre imágenes
+FILTERED_HEADS = ("T1", "T2")                          # métodos cuyas cabezas admiten un filtro h_j(T)
 IMAGE_METHODS = ("B1", "T2", "G", "GC")                # con k=0 no hay cabeza gradiente que apagar (B3, T1)
 # Valor que tenían, cuando aún no existían como opción, las claves que hoy
 # tienen otro valor por defecto: así se leen las corridas guardadas antes.
@@ -137,6 +138,11 @@ def validate(cfg):
         raise ValueError(f"laplaciano desconocido: {ch['laplacian']!r} (opciones: {chebfilter.LAPLACIANS})")
     if int(ch["degree"]) != ch["degree"] or ch["degree"] < 1:
         raise ValueError(f"cheb.degree debe ser un entero positivo: {ch['degree']!r}")
+    if ch["heads"] and cfg["method"] not in FILTERED_HEADS:
+        raise ValueError(f"cheb.heads pone un filtro en cada cabeza de TSNR {FILTERED_HEADS}; "
+                         f"el método {cfg['method']} no tiene cabezas por modo")
+    if ch["learnable"] and not (cfg["method"] == "GC" or ch["heads"]):
+        raise ValueError("cheb.learnable necesita un filtro que aprender: method=GC, o cheb.heads=true con T1 o T2")
     if cfg["loss"]["weighting"] not in WEIGHTINGS:
         raise ValueError(f"ponderación desconocida: {cfg['loss']['weighting']!r} (opciones: {WEIGHTINGS})")
     if cfg["loss"]["weighting"] != "fixed" and cfg["method"] in ("G", "GC"):
@@ -322,6 +328,8 @@ def build_loss(cfg, op, hodge, S=None):
     weights = {j: w for j, w in lo["weights"].items() if j in hodge.modes}      # con k=0 no hay modo g
     if cfg["method"] == "G":
         data = CoefficientLoss(S)
+    elif cfg["method"] == "GC" and cfg["cheb"]["learnable"]:
+        data = NullLoss(op)                         # con el filtro entrenable, el objetivo filtrado se iría a cero
     elif cfg["method"] == "GC":                     # el análogo sin autovectores: error visto a través del filtro
         data = FilteredLoss(op, build_filter(cfg, op, hodge))
     else:
@@ -354,9 +362,37 @@ def fit_loss_weights(criterion, op, hodge, x, subset, limit=2048, batch_size=256
 def build_net(cfg, op, hodge, S=None):
     """Red del método de `cfg`, con el ancho, el relleno y la entrada configurados."""
     m = cfg["model"]
-    filt = build_filter(cfg, op, hodge) if cfg["method"] == "GC" else None
+    learn = cfg["cheb"]["learnable"]
+    filt = build_filter(cfg, op, hodge, learn) if cfg["method"] == "GC" else None
     return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"], channels(cfg),
-                       filt=filt)
+                       filt=filt, head_filters=head_filters(cfg, op, hodge))
+
+
+def head_filters(cfg, op, hodge):
+    """Con `cheb.heads`, un filtro h_j(T) por cabeza activa de T1 o T2 -> {modo: filtro}; si no, None.
+
+    La cabeza armónica no lleva: el laplaciano se anula en el espacio armónico
+    y allí h(T) sería una constante.
+    """
+    if not cfg["cheb"]["heads"] or cfg["method"] not in FILTERED_HEADS:
+        return None
+    active = SOLENOIDAL if cfg["method"] == "T1" else hodge.modes
+    return {j: build_filter(cfg, op, hodge, cfg["cheb"]["learnable"]) for j in active if j != "h"}
+
+
+def filter_responses(model, points=9):
+    """Respuesta h(lambda) de los filtros de Chebyshev del modelo en `points` autovalores de 0 a lmax
+    -> {nombre: {"lambda": [...], "h": [...]}}; vacío si el modelo no tiene filtros."""
+    filters = {}
+    if hasattr(model, "filter"):
+        filters["h"] = model.filter
+    for j, f in getattr(getattr(model, "layer", None), "filters", {}).items():
+        filters[f"h_{j}"] = f
+    out = {}
+    for name, f in filters.items():
+        lam = torch.linspace(0, f.lmax, points, dtype=torch.float64)
+        out[name] = {"lambda": [round(float(v), 4) for v in lam], "h": [round(float(v), 5) for v in f.response(lam)]}
+    return out
 
 
 def measure(op, x, noise_std=0.0, generator=None):
@@ -483,8 +519,9 @@ def run_name(cfg):
             parts += graph_tag(cfg)
         elif o["type"] not in ("blur", "kspace") and cfg["gsnr"]["graph"] != "periodic":
             parts.append(cfg["gsnr"]["graph"])
-    if cfg["method"] == "GC":
-        parts += [cheb_tag(cfg), *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] == "graph" else [])]
+    if cfg["method"] == "GC" or (cfg["cheb"]["heads"] and cfg["method"] in FILTERED_HEADS):
+        parts += [("" if cfg["method"] == "GC" else "hf") + cheb_tag(cfg),
+                  *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] == "graph" else [])]
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
     if cfg["loss"]["weighting"] != "fixed":
@@ -502,7 +539,8 @@ def cheb_tag(cfg):
     """Parte del nombre que identifica el filtro de Chebyshev: forma, parámetro, grado y laplaciano."""
     c = cfg["cheb"]
     shape = {"heat": f"heat{c['tau']}", "step": f"step{c['cutoff']}w{c['width']}", "identity": "id"}[c["filter"]]
-    return f"cheb{shape}d{c['degree']}" + ("LI" if c["laplacian"] == "identity" else "")
+    return (f"cheb{shape}d{c['degree']}" + ("LI" if c["laplacian"] == "identity" else "")
+            + ("learn" if c["learnable"] else ""))
 
 
 def run_dir(cfg):
@@ -665,6 +703,9 @@ def fit(cfg, fields=None, resume=False):
                "best_step": state["best_step"], "seconds": history[-1]["seconds"],
                "best_val": {k[4:]: v for k, v in best.items() if k.startswith("val_")},
                "final_val": {k[4:]: v for k, v in history[-1].items() if k.startswith("val_")}}
+    responses = filter_responses(model)
+    if responses:                                            # forma de los filtros (aprendida o fija) al terminar
+        summary["cheb_response"] = responses
     if hasattr(criterion.data, "effective_weights"):         # pesos con los que terminó cada componente
         summary["loss_weights"] = criterion.data.effective_weights()
         if variances is not None:
