@@ -24,10 +24,17 @@ va a un archivo, como en `experiments.py`, solo quedan las líneas de validació
 
 El conjunto de test no se usa aquí: solo lo lee eval.py.
 
+Con `data.dataset: celeba` (configs/celeba/) la señal es una imagen RGB, una
+0-cocadena: los mismos operadores canal a canal, la descomposición de Hodge de
+k=0 (parte coexacta y media por canal, `tsnr.hodge.scalar`) y el presupuesto
+por épocas de GSNR (`train.epochs`). Ahí TSNR se reduce a GSNR: es el control
+de escala, no donde se esperan ganancias.
+
 Uso:
     python train.py --config configs/T2.yaml
     python train.py --config configs/B1.yaml --set data.kind=coupled train.seed=1
     python train.py --config configs/T2.yaml --resume      # continúa o salta si ya terminó
+    python train.py --config configs/celeba/sr4_128.yaml   # CelebA, super-resolución x4 a 128 x 128
 """
 import argparse
 import copy
@@ -40,22 +47,28 @@ import torch
 import yaml
 from tqdm import tqdm
 
+from tsnr.data import celeba
 from tsnr.data.cifar import DEFAULT_ROOT, KINDS, CIFARFields
 from tsnr.hodge.projectors import TorusHodge
-from tsnr.losses import CoefficientLoss, HodgeNullLoss, SmoothReg, TotalLoss
-from tsnr.metrics import MetricMeter, count_parameters, field_metrics
+from tsnr.hodge.scalar import ScalarHodge
+from tsnr.losses import REG_MODES, CoefficientLoss, HodgeNullLoss, SmoothReg, TotalLoss
+from tsnr.metrics import MetricMeter, count_parameters, signal_metrics
 from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
 from tsnr.operators.blur import GaussianBlur
 from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
-from tsnr.operators.sampling import PointSampling, mosaic_mask, random_edge_mask
+from tsnr.operators.sampling import PointSampling, bayer_mask, mosaic_mask, random_edge_mask
 from tsnr.operators.superres import Downsampling
 from tsnr.spectral.graphmodes import BOUNDARIES, GraphNullModes
+from tsnr.spectral.imagemodes import ChannelNullModes
 from tsnr.spectral.nullmodes import SmoothNullModes
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
 OPERATORS = ("blur", "sr", "mosaic", "cs", "kspace", "points")
+DATASETS = ("cifar", "celeba")
+IMAGE_OPERATORS = ("blur", "sr", "mosaic", "cs")       # los modelos directos de GSNR, sobre imágenes
+IMAGE_METHODS = ("B1", "T2", "G")                      # con k=0 no hay cabeza gradiente que apagar (B3, T1)
 # Valor que tenían, cuando aún no existían como opción, las claves que hoy
 # tienen otro valor por defecto: así se leen las corridas guardadas antes.
 LEGACY = {"operator": {"type": "kspace"}, "model": {"input": "pinv"}}
@@ -115,6 +128,22 @@ def validate(cfg):
         raise ValueError(f"entrada de la red desconocida: {cfg['model']['input']!r} (opciones: {INPUTS})")
     if cfg["operator"]["noise_std"] < 0:
         raise ValueError(f"noise_std no puede ser negativo: {cfg['operator']['noise_std']!r}")
+    d, t = cfg["data"], cfg["train"]
+    if d["dataset"] not in DATASETS:
+        raise ValueError(f"conjunto de datos desconocido: {d['dataset']!r} (opciones: {DATASETS})")
+    if d["dataset"] == "celeba":
+        if cfg["operator"]["type"] not in IMAGE_OPERATORS:
+            raise ValueError(f"con imágenes el operador debe ser uno de {IMAGE_OPERATORS}: "
+                             f"{cfg['operator']['type']!r}")
+        if cfg["method"] not in IMAGE_METHODS:
+            raise ValueError(f"con imágenes (k=0) el método debe ser uno de {IMAGE_METHODS}: {cfg['method']!r}")
+        if d["resize"] not in celeba.RESIZE:
+            raise ValueError(f"resize desconocido: {d['resize']!r} (opciones: {celeba.RESIZE})")
+    for key in ("epochs", "eval_epochs"):
+        if t[key] is not None and (int(t[key]) != t[key] or t[key] < 1):
+            raise ValueError(f"train.{key} debe ser un entero positivo o null: {t[key]!r}")
+    if t["eval_epochs"] is not None and t["epochs"] is None:
+        raise ValueError("train.eval_epochs solo tiene sentido con train.epochs")
 
 
 def complete_config(cfg):
@@ -141,9 +170,29 @@ def pick_device(name):
     return torch.device(name)
 
 
+def is_image(cfg):
+    """True si la señal es una imagen (0-cocadena) y no un campo en las aristas."""
+    return cfg["data"]["dataset"] == "celeba"
+
+
+def channels(cfg):
+    """Canales de la señal: 3 (RGB) para una imagen, 2 (ux, uy) para un campo."""
+    return 3 if is_image(cfg) else 2
+
+
+def as_signal(x):
+    """Lote listo para la red: las imágenes guardadas en uint8 pasan a float32 en [0, 1]."""
+    return celeba.to_float(x)
+
+
 def load_fields(cfg, split, device=None, root=DEFAULT_ROOT):
-    """Todos los campos (N, 2, 32, 32) de una partición de CIFAR-10."""
+    """Todas las señales de una partición: campos (N, 2, 32, 32) de CIFAR-10 o
+    imágenes de CelebA (N, 3, n, n) en uint8 (ver `as_signal`)."""
     d = cfg["data"]
+    if is_image(cfg):
+        n = {"train": d["n_pool"], "val": d["n_val"], "test": d["n_test"]}[split]
+        x = celeba.load_celeba(split, d["size"], n, d["resize"], d["root"] or celeba.DEFAULT_ROOT)
+        return x if device is None else x.to(device)
     if d["size"] != 32:
         raise ValueError(f"los campos de CIFAR-10 son de 32 x 32, no de {d['size']}")
     return CIFARFields(split, d["kind"], d["margin"], d["chroma"], d["grad_fraction"], root=root).tensor(device)
@@ -192,6 +241,8 @@ def build_operator(cfg, device):
     suaves del grafo, densa).
     """
     o, g, n = cfg["operator"], cfg["gsnr"], cfg["data"]["size"]
+    if is_image(cfg):
+        return build_image_operator(cfg, device)
     hodge, S = TorusHodge(n, n), None
     if o["type"] in ("blur", "kspace"):
         if o["type"] == "blur":
@@ -220,17 +271,47 @@ def build_operator(cfg, device):
     return op.to(device), hodge.to(device), None if S is None else S.to(device)
 
 
+def build_image_operator(cfg, device):
+    """`build_operator` para imágenes (k=0): los cuatro modelos directos de GSNR
+    canal a canal, la descomposición de Hodge de 0-cocadenas y, para G, la S
+    densa de GSNR sobre el grafo de `graph` (una autodescomposición por canal)."""
+    o, g, gr, n = cfg["operator"], cfg["gsnr"], cfg["graph"], cfg["data"]["size"]
+    hodge = ScalarHodge(n, n, gr["neighbors"], gr["boundary"])
+    if o["type"] == "sr":
+        if n % o["factor"]:
+            raise ValueError(f"el factor {o['factor']} no divide al lado de la imagen ({n})")
+        op = Downsampling(o["factor"], o["sr_mode"])
+    elif o["type"] == "blur":
+        op = GaussianBlur((n, n), o["sigma"], o["rcond"])
+    elif o["type"] == "mosaic":
+        op = PointSampling(bayer_mask(n, n))
+    elif o["type"] == "cs":
+        op = HadamardCS((n, n), o["cs_ratio"])
+    else:
+        raise ValueError(f"con imágenes el operador debe ser uno de {IMAGE_OPERATORS}: {o['type']!r}")
+    S = None
+    if cfg["method"] == "G":
+        if g["modes"] != "auto":
+            raise ValueError("gsnr.modes solo se puede elegir con los operadores blur y kspace sobre campos")
+        S = ChannelNullModes(op.to(device), (n, n), channels(cfg), g["p"], gr["neighbors"], gr["boundary"])
+    return op.to(device), hodge.to(device), None if S is None else S.to(device)
+
+
 def build_loss(cfg, op, hodge, S=None):
     lo = cfg["loss"]
-    data = CoefficientLoss(S) if cfg["method"] == "G" else HodgeNullLoss(op, hodge, lo["weights"])
-    reg = SmoothReg(op, hodge, lo["tau"], degree=lo["cheb_degree"]) if lo["lam"] else None
+    weights = {j: w for j, w in lo["weights"].items() if j in hodge.modes}      # con k=0 no hay modo g
+    data = CoefficientLoss(S) if cfg["method"] == "G" else HodgeNullLoss(op, hodge, weights)
+    reg = None
+    if lo["lam"]:
+        reg = SmoothReg(op, hodge, lo["tau"], modes=tuple(j for j in REG_MODES if j in hodge.modes),
+                        degree=lo["cheb_degree"], lmax=hodge.lmax)
     return TotalLoss(data, reg, lo["lam"])
 
 
 def build_net(cfg, op, hodge, S=None):
     """Red del método de `cfg`, con el ancho, el relleno y la entrada configurados."""
     m = cfg["model"]
-    return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"])
+    return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"], channels(cfg))
 
 
 def measure(op, x, noise_std=0.0, generator=None):
@@ -250,10 +331,10 @@ def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion
     gen = torch.Generator(device=x.device).manual_seed(noise_seed)
     meter, loss, n = MetricMeter(), 0.0, 0
     for s in range(0, len(x), batch_size):
-        xb = x[s:s + batch_size]
+        xb = as_signal(x[s:s + batch_size])
         y = measure(op, xb, noise_std, gen)
         x_hat = reconstruct(method, model, op, y)
-        meter.update(field_metrics(op, hodge, x_hat, xb, y))
+        meter.update(signal_metrics(op, hodge, x_hat, xb, y))
         if criterion is not None:
             loss, n = loss + float(criterion(x_hat, xb)) * len(xb), n + len(xb)
     out = meter.mean()
@@ -287,13 +368,28 @@ class BatchSampler:
         self.order, self.pos = state["order"].cpu(), state["pos"]
 
 
-def learning_rate(cfg, step):
-    """Tasa de aprendizaje del paso `step` (1..steps)."""
+def budget(cfg, n_train):
+    """-> (pasos totales, pasos entre evaluaciones).
+
+    Por pasos (`train.steps`, `train.eval_every`) o, si `train.epochs` no es
+    null, por épocas como GSNR: una época son `n_train // batch_size` lotes
+    (los que da `BatchSampler` antes de volver a barajar).
+    """
+    t = cfg["train"]
+    if t["epochs"] is None:
+        return t["steps"], t["eval_every"]
+    per_epoch = max(1, n_train // min(t["batch_size"], n_train))
+    every = per_epoch * t["eval_epochs"] if t["eval_epochs"] is not None else t["eval_every"]
+    return per_epoch * t["epochs"], every
+
+
+def learning_rate(cfg, step, total=None):
+    """Tasa de aprendizaje del paso `step` (1..total; por defecto, `train.steps`)."""
     t = cfg["train"]
     if t["scheduler"] == "constant":
         return t["lr"]
     if t["scheduler"] == "cosine":                      # de lr a 0 a lo largo del presupuesto
-        return t["lr"] * 0.5 * (1 + math.cos(math.pi * (step - 1) / t["steps"]))
+        return t["lr"] * 0.5 * (1 + math.cos(math.pi * (step - 1) / (total or t["steps"])))
     raise ValueError(f"scheduler desconocido: {t['scheduler']!r}")
 
 
@@ -326,17 +422,28 @@ def run_name(cfg):
     d, o, m, t = cfg["data"], cfg["operator"], cfg["model"], cfg["train"]
     parts = [cfg["method"], d["kind"], f"n{d['size']}", f"tr{d['n_train'] or 'all'}",
              f"w{m['base_channel']}", m["padding"], *operator_tag(o)]
+    if is_image(cfg):                                    # el conjunto en vez del tipo de campo
+        parts[1] = "celeba" + ("" if d["resize"] == "stretch" else "crop")
+        parts[3] = f"tr{d['n_train'] or d['n_pool']}"
     if o["noise_std"]:
         parts.append(f"noise{o['noise_std']}")
     if m["input"] == "pinv" and input_matters(o):
         parts.append("pinvin")
     if cfg["method"] == "G":
         parts.append(f"p{cfg['gsnr']['p']}")
-        if o["type"] not in ("blur", "kspace") and cfg["gsnr"]["graph"] != "periodic":
+        if is_image(cfg):
+            parts += graph_tag(cfg)
+        elif o["type"] not in ("blur", "kspace") and cfg["gsnr"]["graph"] != "periodic":
             parts.append(cfg["gsnr"]["graph"])
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
     return "_".join(parts + [f"seed{t['seed']}"])
+
+
+def graph_tag(cfg):
+    """Partes del nombre que identifican el grafo de L_0 (k=0) cuando no es el de por defecto."""
+    g = cfg["graph"]
+    return (["8nn"] if g["neighbors"] == 8 else []) + (["periodic"] if g["boundary"] == "periodic" else [])
 
 
 def run_dir(cfg):
@@ -391,6 +498,8 @@ def fit(cfg, fields=None, resume=False):
     device = pick_device(cfg["device"])
     if fields is not None:
         cfg = _merge(cfg, {"data": {"size": fields["train"].shape[-1]}})
+        if is_image(cfg):                               # las imágenes que se cargan son las que se pasan
+            cfg = _merge(cfg, {"data": {"n_pool": len(fields["train"])}})
     out = run_dir(cfg)
     if resume and (out / "summary.yaml").exists():
         with open(out / "config.yaml", encoding="utf-8") as f:
@@ -405,6 +514,7 @@ def fit(cfg, fields=None, resume=False):
         fields = {s: load_fields(cfg, s, device) for s in ("train", "val")}
     x_train, x_val = fields["train"].to(device), fields["val"].to(device)
     subset = train_subset(len(x_train), cfg["data"]["n_train"], t["seed"])
+    total, every = budget(cfg, len(subset))
 
     op, hodge, S = build_operator(cfg, device)
     model = build_net(cfg, op, hodge, S).to(device)
@@ -430,19 +540,21 @@ def fit(cfg, fields=None, resume=False):
     with open(out / "config.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
     n_params = count_parameters(model)
-    print(f"{cfg['method']} | {cfg['data']['kind']} | {len(subset)} campos de entrenamiento | "
-          f"{n_params / 1e6:.3f} M parámetros | {device} | {out}", flush=True)
+    label = f"celeba {cfg['data']['size']}" if is_image(cfg) else cfg["data"]["kind"]
+    what = "imágenes" if is_image(cfg) else "campos"
+    print(f"{cfg['method']} | {label} | {len(subset)} {what} de entrenamiento | "
+          f"{n_params / 1e6:.3f} M parámetros | {total} pasos | {device} | {out}", flush=True)
 
     history, t0, stopped = state["history"], time.time() - state["seconds"], False
     running = torch.as_tensor(state["running"], device=device)
     # disable=None: la barra solo se dibuja si la salida de errores es una terminal
-    bar = tqdm(total=t["steps"], initial=state["step"], desc=f"{cfg['method']} {cfg['data']['kind']}",
+    bar = tqdm(total=total, initial=state["step"], desc=f"{cfg['method']} {label}",
                unit="paso", dynamic_ncols=True, disable=None)
-    for step in range(state["step"] + 1, t["steps"] + 1):
+    for step in range(state["step"] + 1, total + 1):
         model.train()
         for group in optimizer.param_groups:
-            group["lr"] = learning_rate(cfg, step)
-        x = x_train[sampler.next().to(device)]
+            group["lr"] = learning_rate(cfg, step, total)
+        x = as_signal(x_train[sampler.next().to(device)])
         loss = criterion(model(measure(op, x, noise, noise_gen)), x)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -450,11 +562,11 @@ def fit(cfg, fields=None, resume=False):
         running = running + loss.detach()
         state["n_running"] += 1
         bar.update()
-        if step % t["eval_every"] and step != t["steps"]:
+        if step % every and step != total:
             continue
 
         val = evaluate(cfg["method"], model, op, hodge, x_val, noise, criterion=criterion)
-        history.append({"step": step, "lr": learning_rate(cfg, step), "seconds": time.time() - t0,
+        history.append({"step": step, "lr": learning_rate(cfg, step, total), "seconds": time.time() - t0,
                         "train_loss": float(running) / state["n_running"],
                         **{f"val_{k}": v for k, v in val.items()}})
         running, state["n_running"] = torch.zeros((), device=device), 0
@@ -464,9 +576,10 @@ def fit(cfg, fields=None, resume=False):
             torch.save(model.state_dict(), out / "best.pt")
         else:
             state["bad_evals"] += 1
-        say(f"paso {step}/{t['steps']} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
-            f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}) | PSNR {val['psnr']:.2f} dB | "
-            f"SSIM {val['ssim']:.4f}{' *' if improved else ''}")
+        parts = " ".join(f"{j} {val[f'null_{j}']:.4f}" for j in hodge.modes)
+        say(f"paso {step}/{total} | pérdida {history[-1]['train_loss']:.5f} / val {val['loss']:.5f} | "
+            f"NRMSE val {val['nrmse']:.4f} (nulo {val['nrmse_null']:.4f}, rango {val['nrmse_range']:.4f}; "
+            f"por componente {parts}) | PSNR {val['psnr']:.2f} dB | SSIM {val['ssim']:.4f}{' *' if improved else ''}")
         bar.set_postfix_str(f"NRMSE val {val['nrmse']:.4f}, mejor {state['best_val']:.4f}")
         state.update(step=step, seconds=time.time() - t0, running=0.0)
         torch.save({"config": cfg, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -483,7 +596,7 @@ def fit(cfg, fields=None, resume=False):
     best = next(h for h in history if h["step"] == state["best_step"])
     summary = {"run": out.name, "method": cfg["method"], "kind": cfg["data"]["kind"],
                "n_train": int(len(subset)), "seed": t["seed"], "n_params": n_params,
-               "steps_budget": t["steps"], "steps_run": history[-1]["step"], "stopped_early": stopped,
+               "steps_budget": total, "steps_run": history[-1]["step"], "stopped_early": stopped,
                "best_step": state["best_step"], "seconds": history[-1]["seconds"],
                "best_val": {k[4:]: v for k, v in best.items() if k.startswith("val_")},
                "final_val": {k[4:]: v for k, v in history[-1].items() if k.startswith("val_")}}

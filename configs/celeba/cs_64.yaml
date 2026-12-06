@@ -1,0 +1,7 @@
+# Compressed sensing a 64 x 64: las primeras filas de Hadamard, m / n = 0.1.
+base: base.yaml
+data:
+  size: 64
+operator:
+  type: cs
+  cs_ratio: 0.1
