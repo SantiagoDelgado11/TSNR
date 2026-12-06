@@ -72,7 +72,8 @@ def graph_note(cfg):
 
 def filter_note(cfg):
     c = cfg["cheb"]
-    shape = {"heat": f"calor τ = {c['tau']:g}", "step": f"escalón en {c['cutoff']:g}", "identity": "h = 1"}[c["filter"]]
+    cut = f"p = {cfg['gsnr']['p']:g}" if c["cutoff"] == "auto" else f"corte {c['cutoff']:g}"
+    shape = {"heat": f"calor τ = {c['tau']:g}", "step": f"escalón, {cut}", "identity": "h = 1"}[c["filter"]]
     return f"{shape}, grado {c['degree']}" + (", coeficientes aprendidos" if c["learnable"] else "")
 
 

@@ -23,9 +23,16 @@ grafo (`tsnr.complex.graph`), el L_1 de Hodge, o la identidad. Con L = I,
 T = P_N y F = h(1) P_N: es el primer peldaño de la escalera de ablación
 L = I -> L_0 (4 vecinos) -> L_0 (8 vecinos), con la misma implementación.
 
+El corte del escalón se puede dar a mano o calibrar (`calibrate_cutoff`) para
+que el filtro deje pasar la misma fracción `p` del espacio nulo que la S de
+GSNR: tr(F) / tr(P_N) = p. La traza se estima con vectores de Rademacher, sin
+autovalores, así que la calibración también es sin matrices.
+
 Con `learnable=True` los coeficientes de Chebyshev son parámetros (§7): la
 forma del filtro se aprende con el resto de la red, partiendo de `h`.
 """
+import copy
+
 import torch
 from torch import nn
 
@@ -86,7 +93,7 @@ class ChebNullFilter(nn.Module):
         if self.learnable:
             self.coeffs = nn.Parameter(coeffs.to(torch.float32))
         else:
-            self.register_buffer("coeffs", coeffs, persistent=False)
+            self.register_buffer("coeffs", coeffs)      # se guardan con el modelo: el filtro entrenado, a cualquier tamaño
 
     def T(self, v):
         """T v = P_N L P_N v."""
@@ -117,13 +124,55 @@ class ChebNullFilter(nn.Module):
         return float((z * self.forward(z)).sum()) / max(null, 1e-12)
 
 
-def build_filter(op, hodge, laplacian="graph", kind="heat", tau=0.5, cutoff=2.0, width=0.5, degree=20,
-                 learnable=False):
+@torch.no_grad()
+def calibrate_cutoff(op, laplacian, lmax, p, shape, width=0.5, degree=20, probes=8, iters=14, seed=0):
+    """Corte del filtro `step` con el que deja pasar la fracción `p` del espacio nulo:
+    tr(F) / tr(P_N) = p, el `p` de GSNR.
+
+    Bisección sobre el corte (la fracción crece con él), con la traza estimada
+    por Hutchinson sobre `probes` vectores fijos. Se hace en CPU y float64 con
+    una copia del operador, para que el resultado no dependa del dispositivo.
+    El corte depende del operador y del tamaño de la imagen; los coeficientes
+    del filtro se guardan con el modelo, así que al evaluar una corrida a otra
+    resolución se usa el filtro con el que se entrenó, no uno recalibrado.
+
+    shape: forma (C, H, W) de la señal.
+    """
+    if not 0 < p <= 1:
+        raise ValueError(f"p debe estar en (0, 1]: {p!r}")
+    op = copy.deepcopy(op).cpu().double()
+    lmax = 1.0 if laplacian is None else float(lmax)
+    gen = torch.Generator().manual_seed(seed)
+    z = (torch.randint(0, 2, (probes, *shape), generator=gen) * 2 - 1).double()
+    null = float((z * op.null_proj(z)).sum())
+    lo, hi = -4 * width, lmax + 4 * width                 # en los extremos el filtro es ~0 y ~1
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        filt = ChebNullFilter(op, laplacian, lmax, filter_function("step", cutoff=mid, width=width), degree)
+        if float((z * filt(z)).sum()) / max(null, 1e-12) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def build_filter(op, hodge, laplacian="graph", kind="heat", tau=0.5, cutoff="auto", width=0.5, degree=20,
+                 learnable=False, p=0.5, shape=None):
     """`ChebNullFilter` sobre el laplaciano de la descomposición de Hodge `hodge`
-    (L_0 del grafo con k = 0, L_1 con k = 1) o sobre la identidad."""
+    (L_0 del grafo con k = 0, L_1 con k = 1) o sobre la identidad.
+
+    Con `kind="step"` y `cutoff="auto"` el corte se calibra para dejar pasar la
+    fracción `p` del espacio nulo (`calibrate_cutoff`), y hace falta `shape`,
+    la forma (C, H, W) de la señal.
+    """
     if laplacian not in LAPLACIANS:
         raise ValueError(f"laplaciano desconocido: {laplacian!r} (opciones: {LAPLACIANS})")
+    lap, lmax = (None, 1.0) if laplacian == "identity" else (hodge.laplacian, hodge.lmax)
+    if kind == "step" and cutoff == "auto":
+        if shape is None:
+            raise ValueError("calibrar el corte (cutoff='auto') necesita la forma (C, H, W) de la señal")
+        cutoff = calibrate_cutoff(op, lap, lmax, p, shape, width, degree)
     h = filter_function(kind, tau, cutoff, width)
-    if laplacian == "identity":
-        return ChebNullFilter(op, None, 1.0, h, degree, learnable)
-    return ChebNullFilter(op, hodge.laplacian, hodge.lmax, h, degree, learnable)
+    filt = ChebNullFilter(op, lap, lmax, h, degree, learnable)
+    filt.cutoff = float(cutoff) if kind == "step" else None
+    return filt

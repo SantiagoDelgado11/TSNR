@@ -54,10 +54,12 @@ gsnr:                 # solo para el método G
 cheb:                 # filtro polinomial sin matrices F = P_N h(T) P_N, T = P_N L P_N.
                       # Es la S de GSNR sin autovectores (method: GC, GSNR-Chebyshev)
   laplacian: graph    # graph: L de la descomposición (L_0 del grafo en imágenes, L_1 en el toro) | identity: L = I
-  filter: heat        # heat: exp(-tau l) | step: escalón suavizado en `cutoff` | identity: h = 1
-  tau: 0.5            # heat
-  cutoff: 2.0         # step: autovalor de corte (el espectro de L está en [0, 8], o [0, 12] con 8 vecinos)
+  filter: step        # step: el escalón de GSNR, suavizado | heat: exp(-tau l) | identity: h = 1
+  cutoff: auto        # step: autovalor de corte. auto = se calibra para que el filtro deje pasar la fracción
+                      #       gsnr.p del espacio nulo, como la S de GSNR (el espectro de L está en [0, 8],
+                      #       o [0, 12] con 8 vecinos)
   width: 0.5          # step: anchura de la transición
+  tau: 0.5            # heat
   degree: 20          # grado del polinomio de Chebyshev (productos por T en cada aplicación)
   heads: false        # T1 y T2: un filtro h_j(T) en la salida de cada cabeza no armónica,
                       #          x_hat = A^+ y + sum_j P_N h_j(T) P_N Pi_j G_j   (false = la ec. 2 tal cual)

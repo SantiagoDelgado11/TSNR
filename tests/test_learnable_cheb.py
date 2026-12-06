@@ -73,15 +73,15 @@ def test_run_names_tell_filtered_and_learnable_runs_apart():
     base = named()
     heads = named("cheb.heads=true")
     learn = named("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity")
-    assert heads.endswith("_hfchebheat0.5d20_seed0") and learn.endswith("_hfchebidd20learn_seed0")
-    assert named("method=GC", "cheb.learnable=true").endswith("_chebheat0.5d20learn_seed0")
+    assert heads.endswith("_hfchebstepp0.5w0.5d20_seed0") and learn.endswith("_hfchebidd20learn_seed0")
+    assert named("method=GC", "cheb.learnable=true").endswith("_chebstepp0.5w0.5d20learn_seed0")
     assert len({base, heads, learn, named("cheb.heads=true", "graph.neighbors=8")}) == 4
     label = lambda *extra: ei.variant(tr.load_config(CONFIGS / "demosaic_64.yaml", list(extra)))
     assert label("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity") == \
         "TSNR (filtro h_j(T) por cabeza: h = 1, grado 20, coeficientes aprendidos)"
-    assert label("method=GC") == "GSNR-Chebyshev (L₀ de 4 vecinos; calor τ = 0.5, grado 20)"
+    assert label("method=GC") == "GSNR-Chebyshev (L₀ de 4 vecinos; escalón, p = 0.5, grado 20)"
     assert label("method=GC", "cheb.laplacian=identity", "cheb.learnable=true") == \
-        "GSNR-Chebyshev (L = I; calor τ = 0.5, grado 20, coeficientes aprendidos)"
+        "GSNR-Chebyshev (L = I; escalón, p = 0.5, grado 20, coeficientes aprendidos)"
 
 
 @pytest.mark.parametrize("method, extra", [("T2", ["cheb.heads=true", "cheb.filter=identity"]), ("GC", [])])
@@ -112,6 +112,8 @@ def test_fixed_filters_are_reported_and_resolution_free(tmp_path):
     tr.fit(cfg, toy())
     run = next(tmp_path.iterdir())
     summary = yaml.safe_load((run / "summary.yaml").read_text(encoding="utf-8"))
-    assert summary["cheb_response"]["h"]["h"][0] == pytest.approx(1.0, abs=1e-4)      # exp(0) = 1
+    response = summary["cheb_response"]["h"]["h"]
+    assert response[0] > 0.95 and response[-1] < 0.05                         # paso bajo: el escalón de GSNR
+    assert 0 < summary["cheb_response"]["h"]["cutoff"] < 8                    # el corte calibrado queda anotado
     shifted = ei.evaluate_run(run, "test", device="cpu", fields=toy_images(8, 4, 32), size=32)
     assert shifted["residual"] < 1e-4

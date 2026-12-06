@@ -157,7 +157,7 @@ def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros"
     El número de cabezas es el de modos de `hodge` (tres con k = 1, dos con
     k = 0), igual en todos los métodos, y `channels` el de canales de la señal.
     `filt`: filtro de GC (por defecto, el de calor sobre el laplaciano de
-    `hodge`). `head_filters`: dict {modo: filtro} para las cabezas de T1 y T2.
+    `hodge`; `train.py` pasa el escalón calibrado con el `p` de GSNR). `head_filters`: dict {modo: filtro} para las cabezas de T1 y T2.
     """
     modes = tuple(getattr(hodge, "modes", HEAD_MODES))
     kw = {"base_channel": base_channel, "padding_mode": padding_mode, "net_input": net_input,

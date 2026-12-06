@@ -106,7 +106,7 @@ class HodgeNullLoss(nn.Module):
             if self.weighting == "variance":
                 w *= float(self.scale[i])
             elif self.weighting == "uncertainty":
-                w *= 0.5 * float(torch.exp(-self.log_var[i]))
+                w *= 0.5 * float(torch.exp(-self.log_var[i].detach()))
             out[j] = w
         return out
 

@@ -136,6 +136,8 @@ def validate(cfg):
         raise ValueError(f"filtro desconocido: {ch['filter']!r} (opciones: {chebfilter.FILTERS})")
     if ch["laplacian"] not in chebfilter.LAPLACIANS:
         raise ValueError(f"laplaciano desconocido: {ch['laplacian']!r} (opciones: {chebfilter.LAPLACIANS})")
+    if ch["cutoff"] != "auto" and not isinstance(ch["cutoff"], (int, float)):
+        raise ValueError(f"cheb.cutoff debe ser un número o auto: {ch['cutoff']!r}")
     if int(ch["degree"]) != ch["degree"] or ch["degree"] < 1:
         raise ValueError(f"cheb.degree debe ser un entero positivo: {ch['degree']!r}")
     if ch["heads"] and cfg["method"] not in FILTERED_HEADS:
@@ -318,9 +320,9 @@ def build_image_operator(cfg, device):
 
 def build_filter(cfg, op, hodge, learnable=False):
     """Filtro de Chebyshev de `cheb`: F = P_N h(T) P_N sobre el laplaciano de `hodge` o la identidad."""
-    c = cfg["cheb"]
+    c, n = cfg["cheb"], cfg["data"]["size"]
     return chebfilter.build_filter(op, hodge, c["laplacian"], c["filter"], c["tau"], c["cutoff"], c["width"],
-                                   c["degree"], learnable)
+                                   c["degree"], learnable, p=cfg["gsnr"]["p"], shape=(channels(cfg), n, n))
 
 
 def build_loss(cfg, op, hodge, S=None):
@@ -392,6 +394,8 @@ def filter_responses(model, points=9):
     for name, f in filters.items():
         lam = torch.linspace(0, f.lmax, points, dtype=torch.float64)
         out[name] = {"lambda": [round(float(v), 4) for v in lam], "h": [round(float(v), 5) for v in f.response(lam)]}
+        if getattr(f, "cutoff", None) is not None:           # escalón: el corte (dado o calibrado al p de GSNR)
+            out[name]["cutoff"] = round(f.cutoff, 4)
     return out
 
 
@@ -538,7 +542,8 @@ def graph_tag(cfg):
 def cheb_tag(cfg):
     """Parte del nombre que identifica el filtro de Chebyshev: forma, parámetro, grado y laplaciano."""
     c = cfg["cheb"]
-    shape = {"heat": f"heat{c['tau']}", "step": f"step{c['cutoff']}w{c['width']}", "identity": "id"}[c["filter"]]
+    cut = f"p{cfg['gsnr']['p']}" if c["cutoff"] == "auto" else c["cutoff"]         # calibrado al p de GSNR
+    shape = {"heat": f"heat{c['tau']}", "step": f"step{cut}w{c['width']}", "identity": "id"}[c["filter"]]
     return (f"cheb{shape}d{c['degree']}" + ("LI" if c["laplacian"] == "identity" else "")
             + ("learn" if c["learnable"] else ""))
 

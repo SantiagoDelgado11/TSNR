@@ -89,7 +89,7 @@ def test_uncertainty_weighting_learns_one_log_variance_per_component(image_setup
     value = loss(x_hat, x)
     value.backward()
     assert loss.log_var.grad.abs().max() < 1e-12
-    assert abs(float(value) - 0.5 * (2 + math.log(comps["c"]) + math.log(comps["h"]))) < 1e-9
+    assert abs(float(value.detach()) - 0.5 * (2 + math.log(comps["c"]) + math.log(comps["h"]))) < 1e-9
     w = loss.effective_weights()
     assert abs(w["c"] * comps["c"] - 0.5) < 1e-9 and abs(w["h"] * comps["h"] - 0.5) < 1e-9   # términos igualados
 

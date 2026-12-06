@@ -15,7 +15,8 @@ from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask
 from tsnr.operators.sampling import PointSampling, bayer_mask
 from tsnr.operators.superres import Downsampling
-from tsnr.spectral.chebfilter import FILTERS, ChebNullFilter, build_filter, cheb_eval, filter_function
+from tsnr.spectral.chebfilter import (FILTERS, ChebNullFilter, build_filter, calibrate_cutoff, cheb_eval,
+                                     filter_function)
 from tsnr.spectral.chebyshev import cheb_coeffs
 from tsnr.spectral.imagemodes import ChannelNullModes
 
@@ -125,6 +126,34 @@ def test_low_pass_filter_keeps_the_smooth_null_modes_of_gsnr(gen):
     assert abs(float(heat[0]) - 1) < 1e-6 and (heat[1:] < heat[:-1] + 1e-9).all() and heat[-1] < 0.05
 
 
+@pytest.mark.parametrize("name", list(OPERATORS))
+def test_calibrated_cutoff_passes_the_fraction_p_of_gsnr(name):
+    """cutoff = "auto": tr(F) / tr(P_N) = p, la fracción del espacio nulo que guarda la S de GSNR."""
+    op, hodge = OPERATORS[name](), ScalarHodge(N, N)
+    PN = dense(op.null_proj)
+    cuts = []
+    for p in (0.25, 0.5, 0.75):
+        filt = build_filter(op, hodge, kind="step", cutoff="auto", width=0.5, degree=20, p=p, shape=(C, N, N))
+        cuts.append(filt.cutoff)
+        assert abs(float(torch.trace(dense(filt)) / torch.trace(PN)) - p) < 0.05      # traza exacta, no la estimada
+    assert cuts[0] < cuts[1] < cuts[2]
+    again = calibrate_cutoff(op, hodge.laplacian, hodge.lmax, 0.75, (C, N, N))
+    assert again == cuts[2]                                                # determinista: mismo corte al reconstruirlo
+
+
+def test_calibration_needs_the_signal_shape_and_a_valid_p():
+    op, hodge = Downsampling(4), ScalarHodge(N, N)
+    with pytest.raises(ValueError, match="forma"):
+        build_filter(op, hodge, kind="step")
+    with pytest.raises(ValueError):
+        calibrate_cutoff(op, hodge.laplacian, hodge.lmax, 0.0, (C, N, N))
+    assert build_filter(op, hodge, kind="step", cutoff=2.0).cutoff == 2.0
+    assert build_filter(op, hodge).cutoff is None                          # el de calor no tiene corte
+    # L = I: todo el espacio nulo tiene autovalor 1 y el corte calibrado cae en la transición
+    flat = build_filter(op, hodge, laplacian="identity", kind="step", p=0.5, shape=(C, N, N))
+    assert abs(flat.effective_p((C, N, N)) - 0.5) < 0.05
+
+
 def test_effective_p_estimates_the_trace_ratio():
     op, hodge = Downsampling(4), ScalarHodge(N, N)
     h = filter_function("heat", tau=0.5)
@@ -222,12 +251,14 @@ def test_config_builds_the_filter_and_names_the_run():
     assert S is None and isinstance(net, heads.GSNRChebNet) and net.filter.degree == 20 and net.filter.lmax == 8.0
     assert isinstance(tr.build_loss(cfg, op, hodge).data, FilteredLoss)
     named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", *extra]))
-    assert named() == "GC_celeba_n128_tr10000_w64_zeros_sr4_noise0.2236_chebheat0.5d20_seed0"
+    assert named() == "GC_celeba_n128_tr10000_w64_zeros_sr4_noise0.2236_chebstepp0.5w0.5d20_seed0"
     ladder = [named("cheb.laplacian=identity"), named(), named("graph.neighbors=8")]
-    assert ladder[0].endswith("_chebheat0.5d20LI_seed0") and ladder[2].endswith("_chebheat0.5d20_8nn_seed0")
+    assert ladder[0].endswith("_chebstepp0.5w0.5d20LI_seed0") and ladder[2].endswith("_chebstepp0.5w0.5d20_8nn_seed0")
     assert len(set(ladder)) == 3
     assert named("cheb.laplacian=identity", "graph.neighbors=8") == ladder[0]          # con L = I el grafo no cuenta
-    assert "_chebstep3.0w0.5d30_" in named("cheb.filter=step", "cheb.cutoff=3.0", "cheb.degree=30")
+    assert "_chebstep3.0w0.5d30_" in named("cheb.cutoff=3.0", "cheb.degree=30")
+    assert "_chebstepp0.3w0.5d20_" in named("gsnr.p=0.3") and "_chebheat0.5d20_" in named("cheb.filter=heat")
+    assert abs(net.filter.effective_p((C, N, N)) - cfg["gsnr"]["p"]) < 0.05           # el corte, calibrado al p de GSNR
     eight = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16", "graph.neighbors=8"])
     op8, hodge8, _ = tr.build_operator(eight, "cpu")
     assert tr.build_net(eight, op8, hodge8).filter.lmax == 12.0
@@ -235,9 +266,9 @@ def test_config_builds_the_filter_and_names_the_run():
     assert tr.build_net(one, *tr.build_operator(one, "cpu")[:2]).filter.laplacian is None
     # con los campos (k=1) el filtro va sobre L_1; el nombre de las demás corridas no cambia
     field = tr.load_config(tr.CONFIGS / "GC.yaml")
-    assert tr.run_name(field) == "GC_sol_n32_trall_w64_zeros_sr4_chebheat0.5d20_seed0"
+    assert tr.run_name(field) == "GC_sol_n32_trall_w64_zeros_sr4_chebstepp0.6w0.5d20_seed0"
     assert tr.run_name(tr.load_config(None, ["cheb.tau=2.0"])) == tr.run_name(tr.load_config())
-    for bad in ("cheb.filter=box", "cheb.laplacian=l1", "cheb.degree=0", "cheb.degree=2.5"):
+    for bad in ("cheb.filter=box", "cheb.laplacian=l1", "cheb.degree=0", "cheb.degree=2.5", "cheb.cutoff=bajo"):
         with pytest.raises(ValueError):
             tr.load_config(None, [bad])
 
