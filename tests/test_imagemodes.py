@@ -107,3 +107,7 @@ def test_rejects_bad_arguments(monkeypatch):
     monkeypatch.setattr(imagemodes, "MAX_DENSE", 32)                           # demasiado grande para la densa
     with pytest.raises(ValueError, match="GSNR-Chebyshev"):
         channel_null_spectrum(op, (N, N), C)
+    with pytest.raises(ValueError, match=f"gsnr.max_pixels={N * N}"):          # el error dice cómo subir el límite
+        ChannelNullModes(op, (N, N), C, 0.5)
+    raised = ChannelNullModes(op, (N, N), C, 0.5, max_dense=N * N)             # ... y subiéndolo, se calcula
+    assert raised.rank > 0 and op(raised.project(torch.randn(2, C, N, N))).abs().max() < 1e-5

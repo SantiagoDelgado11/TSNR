@@ -41,7 +41,8 @@ def test_load_config_inherits_and_overrides():
     o = base["operator"]
     assert (o["type"], o["factor"], o["sr_mode"], o["noise_std"]) == ("sr", 4, "average", 0.0)
     assert (o["sigma"], o["rcond"], o["cs_ratio"], o["fraction"]) == (1.0, 0.05, 0.1, 0.25)
-    assert base["train"]["lr"] == 0.001 and base["gsnr"] == {"p": 0.6, "modes": "auto", "graph": "periodic"}
+    assert base["train"]["lr"] == 0.001 and base["gsnr"] == {"p": 0.6, "modes": "auto", "graph": "periodic",
+                                                                "max_pixels": None}
     cfg = tr.load_config(tr.CONFIGS / "B1.yaml", ["data.kind=coupled", "train.seed=3", "data.n_train=100"])
     assert cfg["method"] == "B1" and cfg["data"]["kind"] == "coupled"
     assert cfg["train"]["seed"] == 3 and cfg["data"]["n_train"] == 100

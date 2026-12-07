@@ -180,7 +180,8 @@ niveles con C = 64, Adam 1e-3 constante, 50 épocas, lotes de 32):
     python train.py --config configs/celeba/blur_64.yaml --set method=T2 train.seed=1 data.n_train=2000
     python eval_images.py                                  # tabla sobre test -> docs/resultados/celeba/
 
-Métodos sobre imágenes: `T2` (TSNR, cabezas c y h), `G` (GSNR con su S densa),
+Métodos sobre imágenes: `T2` (TSNR, cabezas c y h), `G` (GSNR con su S densa;
+a 128 × 128 hace falta `gsnr.max_pixels=16384`),
 `GC` (GSNR-Chebyshev) y `B1` (red de espacio nulo sin estructura). Las corridas
 van a `results/celeba/`. Con imágenes el presupuesto se da en épocas
 (`train.epochs`, `train.eval_epochs`) y los pasos salen de `n_train` y el lote.
@@ -213,14 +214,20 @@ que la de 10 000 (con `--by-epochs`, las mismas épocas, como GSNR).
 `resolution_shift.py` evalúa una corrida a otra resolución sin reentrenar: el
 operador se reconstruye a ese tamaño y la red, que es convolucional, es la
 misma. La S densa de GSNR hay que volver a calcularla al tamaño nuevo: se
-hace mientras quepa (hasta 64 × 64) y por encima sale como «no aplicable»;
-GSNR-Chebyshev y TSNR se mueven a cualquier tamaño.
+hace mientras quepa en el límite `gsnr.max_pixels` de la corrida (por defecto
+hasta 64 × 64) y por encima sale como «no aplicable»; GSNR-Chebyshev y TSNR
+se mueven a cualquier tamaño.
 
 ### GSNR-Chebyshev (§8)
 
 La S de GSNR son autovectores de `T = P_N L P_N`: una matriz de `HW × HW` por
-canal, que a 128 × 128 (16 384²) ya no cabe (`method: G` da un error que lo
-dice a partir de 8 192 píxeles). `method: GC` es el mismo método sin
+canal. A 64 × 64 se calcula en cualquier equipo; a 128 × 128 (16 384²) pide
+unos 17 GB de RAM y varios minutos de CPU antes del primer paso, así que
+`method: G` solo arranca ahí si se sube el límite a propósito:
+
+    python train.py --config configs/celeba/sr4_128.yaml --set method=G gsnr.max_pixels=16384
+
+El coste crece como el cubo del número de píxeles. `method: GC` es el mismo método sin
 autovectores ni matrices: `x̂ = A⁺y + F G(Aᵀy)` con `F = P_N h(T) P_N` por
 recurrencia de Chebyshev, memoria O(N). Por defecto `h` es el escalón de GSNR
 suavizado, con el corte calibrado (bisección sobre una traza estimada, sin

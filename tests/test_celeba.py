@@ -229,6 +229,16 @@ def test_build_operator_for_images():
     assert (hodge.neighbors, hodge.boundary, S.neighbors, S.boundary) == (8, "periodic", 8, "periodic")
     with pytest.raises(ValueError):                                  # 3 no divide a 16
         tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", ["data.size=16", "operator.factor=3"]), "cpu")
+    # el límite de la S densa se sube (o se baja) desde la configuración
+    with pytest.raises(ValueError, match="gsnr.max_pixels=256"):
+        tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", ["data.size=16", "method=G", "gsnr.max_pixels=255"]),
+                          "cpu")
+    _, _, S = tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", [
+        "data.size=16", "method=G", "gsnr.max_pixels=256"]), "cpu")
+    assert isinstance(S, ChannelNullModes)
+    for bad in ("gsnr.max_pixels=0", "gsnr.max_pixels=2.5", "gsnr.max_pixels=mucho"):
+        with pytest.raises(ValueError):
+            tr.load_config(CONFIGS / "sr4_128.yaml", [bad])
 
 
 def test_every_image_method_has_the_same_network():

@@ -127,6 +127,9 @@ def validate(cfg):
         raise ValueError(f"operador desconocido: {cfg['operator']['type']!r} (opciones: {OPERATORS})")
     if cfg["gsnr"]["graph"] not in BOUNDARIES:
         raise ValueError(f"grafo desconocido: {cfg['gsnr']['graph']!r} (opciones: {BOUNDARIES})")
+    limit = cfg["gsnr"].get("max_pixels")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError(f"gsnr.max_pixels debe ser un entero positivo o null: {limit!r}")
     if cfg["model"]["input"] not in INPUTS:
         raise ValueError(f"entrada de la red desconocida: {cfg['model']['input']!r} (opciones: {INPUTS})")
     if cfg["operator"]["noise_std"] < 0:
@@ -314,7 +317,8 @@ def build_image_operator(cfg, device):
     if cfg["method"] == "G":
         if g["modes"] != "auto":
             raise ValueError("gsnr.modes solo se puede elegir con los operadores blur y kspace sobre campos")
-        S = ChannelNullModes(op.to(device), (n, n), channels(cfg), g["p"], gr["neighbors"], gr["boundary"])
+        S = ChannelNullModes(op.to(device), (n, n), channels(cfg), g["p"], gr["neighbors"], gr["boundary"],
+                             max_dense=g.get("max_pixels"))
     return op.to(device), hodge.to(device), None if S is None else S.to(device)
 
 

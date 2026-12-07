@@ -50,6 +50,8 @@ gsnr:                 # solo para el método G
   p: 0.6              # fracción de modos nulos en S (se elige con coverage.py)
   modes: auto         # blur y kspace: auto = c en datos solenoidales, gc en mixtos
   graph: periodic     # sr/mosaic/cs/points: grafo de 4 vecinos periodic (toro) | open (con bordes, como GSNR)
+  max_pixels: null    # imágenes: mayor número de píxeles H*W con el que se calcula la S densa (null = 8192,
+                      #   hasta 64 x 64). A 128 x 128 (16384) pide unos 17 GB de RAM y varios minutos al arrancar
 
 cheb:                 # filtro polinomial sin matrices F = P_N h(T) P_N, T = P_N L P_N.
                       # Es la S de GSNR sin autovectores (method: GC, GSNR-Chebyshev)
