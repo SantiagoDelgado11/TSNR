@@ -410,8 +410,11 @@ def measure(op, x, noise_std=0.0, generator=None):
 
 @torch.no_grad()
 def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion=None, batch_size=100,
-             device=None):
+             device=None, oracle=None):
     """Métricas medias de `method` sobre los campos `x` (ruido fijo por semilla).
+
+    `oracle`: función (x, y) -> x_hat que sustituye al método. Sirve para medir
+    techos que usan la señal verdadera (p. ej. A^+ y + P_N x), no para reconstruir.
 
     El lote de 100 mantiene cada proceso cerca de 1,3 GB de GPU con la red de
     GSNR (C = 64); con lotes de evaluación mucho mayores, varias corridas en
@@ -425,7 +428,7 @@ def evaluate(method, model, op, hodge, x, noise_std=0.0, noise_seed=0, criterion
     for s in range(0, len(x), batch_size):
         xb = as_signal(x[s:s + batch_size].to(device))
         y = measure(op, xb, noise_std, gen)
-        x_hat = reconstruct(method, model, op, y)
+        x_hat = reconstruct(method, model, op, y) if oracle is None else oracle(xb, y)
         meter.update(signal_metrics(op, hodge, x_hat, xb, y))
         if criterion is not None:
             loss, n = loss + float(criterion(x_hat, xb)) * len(xb), n + len(xb)
@@ -623,10 +626,16 @@ def fit(cfg, fields=None, resume=False):
     subset = train_subset(len(x_train), cfg["data"]["n_train"], t["seed"])
     total, every = budget(cfg, len(subset))
 
+    # Coste de la corrida, para la tabla de `eval_images.py`: lo que tarda en prepararse el método antes del
+    # primer paso (la autodescomposición de la S de GSNR, la calibración del filtro) y el pico de memoria de GPU.
+    setup_start = time.time()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     op, hodge, S = build_operator(cfg, device)
     model = build_net(cfg, op, hodge, S).to(device)
     criterion = build_loss(cfg, op, hodge, S).to(device)
     variances = fit_loss_weights(criterion, op, hodge, x_train, subset)
+    setup_seconds = time.time() - setup_start
     # los parámetros de la pérdida (pesos por incertidumbre) se entrenan con los de la red; por defecto no hay
     optimizer = torch.optim.Adam([*model.parameters(), *criterion.parameters()], lr=t["lr"],
                                  fused=device.type == "cuda")
@@ -711,6 +720,8 @@ def fit(cfg, fields=None, resume=False):
                "n_train": int(len(subset)), "seed": t["seed"], "n_params": n_params,
                "steps_budget": total, "steps_run": history[-1]["step"], "stopped_early": stopped,
                "best_step": state["best_step"], "seconds": history[-1]["seconds"],
+               "setup_seconds": round(setup_seconds, 3),
+               "gpu_peak_gb": round(torch.cuda.max_memory_allocated(device) / 2**30, 3) if device.type == "cuda" else None,
                "best_val": {k[4:]: v for k, v in best.items() if k.startswith("val_")},
                "final_val": {k[4:]: v for k, v in history[-1].items() if k.startswith("val_")}}
     responses = filter_responses(model)

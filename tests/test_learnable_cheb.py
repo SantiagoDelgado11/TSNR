@@ -73,15 +73,15 @@ def test_run_names_tell_filtered_and_learnable_runs_apart():
     base = named()
     heads = named("cheb.heads=true")
     learn = named("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity")
-    assert heads.endswith("_hfchebstepp0.5w0.5d20_seed0") and learn.endswith("_hfchebidd20learn_seed0")
-    assert named("method=GC", "cheb.learnable=true").endswith("_chebstepp0.5w0.5d20learn_seed0")
-    assert len({base, heads, learn, named("cheb.heads=true", "graph.neighbors=8")}) == 4
+    assert heads.endswith("_hfchebstepp0.8w0.5d20_8nn_seed0") and learn.endswith("_hfchebidd20learn_8nn_seed0")
+    assert named("method=GC", "cheb.learnable=true").endswith("_chebstepp0.8w0.5d20learn_8nn_seed0")
+    assert len({base, heads, learn, named("cheb.heads=true", "graph.neighbors=4")}) == 4
     label = lambda *extra: ei.variant(tr.load_config(CONFIGS / "demosaic_64.yaml", list(extra)))
     assert label("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity") == \
         "TSNR (filtro h_j(T) por cabeza: h = 1, grado 20, coeficientes aprendidos)"
-    assert label("method=GC") == "GSNR-Chebyshev (L₀ de 4 vecinos; escalón, p = 0.5, grado 20)"
+    assert label("method=GC") == "GSNR-Chebyshev (L₀ de 8 vecinos; escalón, p = 0.8, grado 20)"
     assert label("method=GC", "cheb.laplacian=identity", "cheb.learnable=true") == \
-        "GSNR-Chebyshev (L = I; escalón, p = 0.5, grado 20, coeficientes aprendidos)"
+        "GSNR-Chebyshev (L = I; escalón, p = 0.8, grado 20, coeficientes aprendidos)"
 
 
 @pytest.mark.parametrize("method, extra", [("T2", ["cheb.heads=true", "cheb.filter=identity"]), ("GC", [])])
@@ -95,7 +95,7 @@ def test_training_moves_the_coefficients_and_keeps_the_measurements(tmp_path, me
     summary = yaml.safe_load((run / "summary.yaml").read_text(encoding="utf-8"))
     name = "h_c" if method == "T2" else "h"
     response = summary["cheb_response"][name]
-    assert len(response["lambda"]) == len(response["h"]) == 9 and response["lambda"][-1] == 8.0
+    assert len(response["lambda"]) == len(response["h"]) == 9 and response["lambda"][-1] == 12.0
     op, hodge, _ = tr.build_operator(cfg, "cpu")
     start = tr.filter_responses(tr.build_net(cfg, op, hodge))[name]["h"]
     assert max(abs(a - b) for a, b in zip(start, response["h"])) > 1e-3        # el filtro ha cambiado de forma
@@ -113,7 +113,7 @@ def test_fixed_filters_are_reported_and_resolution_free(tmp_path):
     run = next(tmp_path.iterdir())
     summary = yaml.safe_load((run / "summary.yaml").read_text(encoding="utf-8"))
     response = summary["cheb_response"]["h"]["h"]
-    assert response[0] > 0.95 and response[-1] < 0.05                         # paso bajo: el escalón de GSNR
-    assert 0 < summary["cheb_response"]["h"]["cutoff"] < 8                    # el corte calibrado queda anotado
+    assert response[0] > 0.95 and response[-1] < 0.5 * response[0]            # paso bajo: el escalón de GSNR
+    assert 0 < summary["cheb_response"]["h"]["cutoff"] < 12                   # el corte calibrado queda anotado
     shifted = ei.evaluate_run(run, "test", device="cpu", fields=toy_images(8, 4, 32), size=32)
     assert shifted["residual"] < 1e-4

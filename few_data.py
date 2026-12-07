@@ -79,7 +79,7 @@ def curve(rows, metric):
     lines, reference = {}, {}
     for (_, n), methods in sorted(table.items(), key=lambda kv: kv[0][1]):
         for name, e in methods.items():
-            if e["method"] == ei.REFERENCE:
+            if e["method"] in ei.NO_NETWORK:                 # A⁺y y los techos: líneas horizontales
                 reference[name] = e[metric][0]
             else:
                 lines.setdefault((e["method"], name), []).append((n, *e[metric]))
@@ -105,8 +105,9 @@ def plot(path, rows, title):
             if any(s > 0 for s in std):
                 ax.fill_between(n, [m - s for m, s in zip(mean, std)], [m + s for m, s in zip(mean, std)],
                                 color=color, alpha=0.15, lw=0)
-        for name, value in reference.items():
-            ax.axhline(value, color=REFERENCE_COLOR, lw=1.2, ls=(0, (4, 3)), label=f"{name} (sin red)")
+        dashes = [(0, (4, 3)), (0, (1, 2)), (0, (7, 2, 1, 2))]             # una forma de trazo por referencia
+        for i, (name, value) in enumerate(reference.items()):
+            ax.axhline(value, color=REFERENCE_COLOR, lw=1.2, ls=dashes[i % len(dashes)], label=f"{name} (sin red)")
         sizes = sorted({p[0] for points in lines.values() for p in points})
         ax.set_xscale("log")
         ax.set_xticks(sizes)
@@ -146,7 +147,7 @@ def write_curve(config, all_jobs, report=ei.REPORT, split="test", device="cuda",
     files[0].write_text(ei.markdown(table, split), encoding="utf-8", newline="\n")
     with open(files[1], "w", encoding="utf-8") as f:
         yaml.safe_dump(rows, f, sort_keys=False, allow_unicode=True)
-    if any(r["method"] != ei.REFERENCE for r in rows):
+    if any(r["method"] not in ei.NO_NETWORK for r in rows):
         plot(base.with_suffix(".png"), rows, f"Curva de pocos datos · {ei.task(cfg)} · {split}")
         files.append(base.with_suffix(".png"))
     return rows, files

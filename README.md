@@ -163,14 +163,16 @@ oficiales de validación (se usan 1 000 para elegir el modelo) y test (entero).
 
 ### Tareas
 
-Cada tarea es un YAML de `configs/celeba/` que hereda de `base.yaml` (la
-configuración de GSNR: ruido de varianza 0.05 en las medidas, U-Net de 4
-niveles con C = 64, Adam 1e-3 constante, 50 épocas, lotes de 32):
+Cada tarea es un YAML de `configs/celeba/` que hereda de `base.yaml`, que
+sigue el código de GSNR (`predict_sx.py`, `pnp_gnpn_deblur.py`): U-Net de 4
+niveles con C = 64, Adam 1e-3 constante, 50 épocas, lotes de 32, 10 000
+imágenes, grafo de 8 vecinos, `p = 0.8` y ruido de desviación 0.001 en las
+medidas:
 
 | config | tarea | tamaño |
 |---|---|---|
 | `sr4_128.yaml` | super-resolución ×4 (media de bloques) | 128 × 128 |
-| `blur_64.yaml` | desenfoque gaussiano, σ = 1 (corte de `A⁺` en 0.5) | 64 × 64 |
+| `blur_64.yaml` | desenfoque gaussiano, σ = 1 (corte de `A⁺` en 0.05) | 64 × 64 |
 | `demosaic_64.yaml` | demosaicing, mosaico de Bayer RGGB | 64 × 64 |
 | `cs_64.yaml` | compressed sensing, primeras filas de Hadamard, m/n = 0.1 | 64 × 64 |
 
@@ -192,13 +194,37 @@ Con cualquier método, la validación y `eval_images.py` dan siempre, junto a
 PSNR, SSIM y RMSE: el error en el rango de `A` (`nrmse_range`), en el espacio
 nulo (`nrmse_null`), y el de cada componente de Hodge, entero (`err_c`,
 `err_h`) y dentro del espacio nulo (`null_c`, `null_h`). El PSNR toma 1 como
-rango (imágenes en [0, 1]). Con ruido el error del rango no baja con ningún
-método de la ec. 2: `A⁺y` se queda con el ruido de las medidas, y con
-varianza 0.05 (desviación 0.224) eso pone el techo del PSNR (unos 13 dB en
-super-resolución, donde el RMSE del rango es la desviación del ruido). Por lo
-mismo el desenfoque usa un corte alto (`operator.rcond: 0.5`): con 0.05 la
-pseudoinversa multiplica el ruido por hasta 20. El nivel de ruido es
-`operator.noise_std`.
+rango (imágenes en [0, 1]).
+
+**El ruido pone un techo al PSNR.** La ec. 2 deja las medidas como están
+(`A x̂ = y`), así que el ruido de `y` pasa entero a la reconstrucción y ninguna
+red lo quita. Por eso la configuración usa el ruido del código de GSNR
+(desviación 0.001; GSNR entrena sin ruido y reconstruye con ese valor) y no uno
+mayor. Con varianza 0.05 (`operator.noise_std=0.2236`, 220 veces más) el techo
+son unos 13 dB en super-resolución y 18 dB en demosaicing, y el desenfoque
+necesita además un corte alto (`operator.rcond=0.5`) porque la pseudoinversa
+multiplica ese ruido por hasta `1 / rcond`.
+
+`eval_images.py` enseña esos límites con dos filas que usan la imagen
+verdadera (no son métodos, son cotas):
+
+- **Techo de la ec. 2**: `A⁺y + P_N x`, el espacio nulo perfecto. Lo que le
+  falta para ser la imagen es solo el ruido del rango.
+- **Techo de GSNR**: `A⁺y + SᵀS x`, los coeficientes de S perfectos. Lo que le
+  falta respecto al anterior es la parte del espacio nulo que S deja fuera
+  (la fracción `1 − p`), que en un solo paso no se reconstruye.
+
+Si un método queda cerca de su techo, entrenar más o cambiar la red no puede
+mejorarlo: lo que falta es ruido (primer techo) o es de `p` y del grafo
+(segundo).
+
+**GSNR aquí es GSNR en un solo paso.** En su artículo, la red que predice
+`S x` es un regularizador dentro de un algoritmo iterativo (PnP-PGD con un
+denoiser, 800 a 1 000 iteraciones), y sus PSNR son los de ese algoritmo. En
+este repositorio todos los métodos reconstruyen en un paso con la ec. 2, y la
+fila de GSNR es `A⁺y + SᵀS G(Aᵀy)`: lo que S no cubre queda en cero. El grafo
+y `p` importan mucho en ese régimen (en demosaicing el grafo de 4 vecinos
+pierde varios dB frente al de 8).
 
     python few_data.py --config configs/celeba/demosaic_64.yaml --methods T2 G        # n_train = 500 ... 10 000
     python few_data.py --config configs/celeba/sr4_128.yaml --methods T2 GC --seeds 0 1 2
@@ -218,6 +244,44 @@ hace mientras quepa en el límite `gsnr.max_pixels` de la corrida (por defecto
 hasta 64 × 64) y por encima sale como «no aplicable»; GSNR-Chebyshev y TSNR
 se mueven a cualquier tamaño.
 
+### Coste computacional
+
+`eval_images.py` escribe, detrás de cada tabla de calidad, la de coste de los
+mismos métodos (`tsnr/cost.py`), para poder decir cuál es óptimo y no solo
+cuál da más PSNR:
+
+| Columna | Qué mide | De dónde sale |
+|---|---|---|
+| Preparación (s) | lo que tarda el método en estar listo: construir el operador y, según el caso, autodescomponer la matriz de S (GSNR) o calibrar el filtro (GSNR-Chebyshev) | se mide al cargar la corrida |
+| Entrenamiento (s), ms/paso, GPU entrenando (GB) | tiempo del bucle de entrenamiento y pico de memoria de GPU | `summary.yaml` de la corrida (`seconds`, `gpu_peak_gb`; también guarda `setup_seconds`) |
+| Inferencia (ms/imagen) | reconstrucción completa, con un lote de 32 | se mide: 30 repeticiones tras calentar, mediana, sincronizando la GPU |
+| Capa (ms/imagen) | lo que no es la red: `Aᵀy`, `A⁺y` y la capa de reconstrucción | lo mismo, con la salida de la red ya calculada |
+| GPU inferencia (GB), Matrices (MB) | memoria al reconstruir, y lo que el método guarda además de los pesos | se mide |
+| Operaciones por reconstrucción | veces que se aplica cada pieza (red, `Aᵀ`, `A⁺`, `P_N`, `Π`, `L`, `SᵀS`) | se cuentan: no dependen del equipo |
+| Óptimo | frente de Pareto: «sí» si ningún otro método lo iguala o mejora a la vez en PSNR, tiempo de inferencia, preparación y matrices guardadas | se calcula de las columnas anteriores |
+
+La red es la misma en todos los métodos (mismos parámetros), así que la
+diferencia de coste está en la capa y en lo que hay que preparar y guardar.
+Con `n = HW` píxeles por canal, `C` canales, `c_A` el coste de aplicar el
+operador (`O(n)` en el mosaico y la super-resolución, `O(n log n)` en el
+desenfoque y Hadamard) y `K` el grado del filtro:
+
+| Método | Operaciones de la capa | Tiempo de la capa | Preparación | Memoria además de la red |
+|---|---|---|---|---|
+| TSNR | 2 `P_N` + 2 `Π` (con k = 0) | `O(C · c_A)` | ninguna | `O(C n)`: no guarda matrices |
+| GSNR (S densa) | 1 `SᵀS` | `O(p · C · n²)` | autodescomposición: `O(n³)` de tiempo y unas 8 matrices de `n × n` en RAM, por canal distinto | `O(p · C · n²)`: los autovectores |
+| GSNR-Chebyshev | (2K + 2) `P_N` + K `L` | `O(K · C · c_A)` | calibrar el corte: unas decenas de aplicaciones del filtro | `O(C n)`: K + 1 coeficientes |
+
+Esa tabla es teórica; los tiempos y la memoria de la tabla del informe son
+medidas del equipo donde se ejecuta `eval_images.py` (su nombre va en la
+cabecera) y quedan guardadas en `cost.yaml` dentro de cada corrida, una
+entrada por equipo y tamaño de lote. `tests/test_cost.py` comprueba el conteo
+de operaciones contra las fórmulas.
+
+    python eval_images.py                       # calidad y coste
+    python eval_images.py --cost-batch 1        # coste de reconstruir de una en una
+    python eval_images.py --no-cost             # solo la calidad
+
 ### GSNR-Chebyshev (§8)
 
 La S de GSNR son autovectores de `T = P_N L P_N`: una matriz de `HW × HW` por
@@ -236,8 +300,8 @@ que la S. `tests/test_chebfilter.py` comprueba a 16 × 16 que coincide con la
 autodescomposición densa.
 
     python train.py --config configs/celeba/sr4_128.yaml --set method=GC cheb.laplacian=identity   # L = I
-    python train.py --config configs/celeba/sr4_128.yaml --set method=GC                           # L_0, 4 vecinos
-    python train.py --config configs/celeba/sr4_128.yaml --set method=GC graph.neighbors=8         # L_0, 8 vecinos
+    python train.py --config configs/celeba/sr4_128.yaml --set method=GC graph.neighbors=4         # L_0, 4 vecinos
+    python train.py --config configs/celeba/sr4_128.yaml --set method=GC                           # L_0, 8 vecinos
 
 Esa es la escalera de ablación, con la misma implementación en los tres
 peldaños. Claves de `cheb`: `filter` (`step`, `heat`, `identity`), `cutoff`

@@ -159,19 +159,20 @@ def test_missing_data_explains_how_to_place_them_by_hand(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------
 
 def test_task_configs_replicate_gsnr():
-    """10 000 imágenes, sigma^2 = 0.05, UNetLeon C = 64, Adam 1e-3, 50 épocas, lotes de 32."""
+    """10 000 imágenes, ruido 0.001, grafo de 8 vecinos, p = 0.8, UNetLeon C = 64, Adam 1e-3, 50 épocas, lotes de 32."""
     for task, (operator, size) in TASKS.items():
         cfg = tr.load_config(CONFIGS / f"{task}.yaml")
         d, o, t = cfg["data"], cfg["operator"], cfg["train"]
         assert (d["dataset"], d["size"], d["n_pool"], d["resize"]) == ("celeba", size, 10000, "stretch")
-        assert o["type"] == operator and abs(o["noise_std"] ** 2 - 0.05) < 1e-4
+        assert o["type"] == operator and o["noise_std"] == 0.001                 # el sigma_noise del código de GSNR
+        assert cfg["graph"] == {"neighbors": 8, "boundary": "open"} and cfg["gsnr"]["p"] == 0.8
         assert cfg["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint"}
         assert (t["epochs"], t["batch_size"], t["lr"], t["scheduler"]) == (50, 32, 0.001, "constant")
         assert tr.budget(cfg, 10000) == (50 * 312, 312) and cfg["out"] == "results/celeba"
     sr = tr.load_config(CONFIGS / "sr4_128.yaml")["operator"]
     assert (sr["factor"], sr["sr_mode"]) == (4, "average")
     blur, cs = (tr.load_config(CONFIGS / f"{t}.yaml")["operator"] for t in ("blur_64", "cs_64"))
-    assert blur["sigma"] == 1.0 and blur["rcond"] == 0.5 and cs["cs_ratio"] == 0.1
+    assert blur["sigma"] == 1.0 and blur["rcond"] == 0.05 and cs["cs_ratio"] == 0.1
 
 
 def test_default_config_is_still_the_cifar_fields():
@@ -201,12 +202,13 @@ def test_bad_image_configs_are_rejected():
 
 def test_run_names_of_image_runs():
     named = lambda task, *extra: tr.run_name(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
-    assert named("sr4_128") == "T2_celeba_n128_tr10000_w64_zeros_sr4_noise0.2236_seed0"
+    assert named("sr4_128") == "T2_celeba_n128_tr10000_w64_zeros_sr4_noise0.001_seed0"
     assert named("cs_64", "data.n_train=500", "operator.noise_std=0").startswith("T2_celeba_n64_tr500_w64_zeros_cs0.1_seed")
     assert "_celebacrop_" in named("blur_64", "data.resize=center_crop")
-    assert named("demosaic_64", "method=G").endswith("_mosaic_noise0.2236_p0.5_seed0")
-    assert named("demosaic_64", "method=G", "graph.neighbors=8", "graph.boundary=periodic").endswith("_p0.5_8nn_periodic_seed0")
-    assert named("demosaic_64", "graph.neighbors=8") == named("demosaic_64")          # el grafo solo cuenta con S
+    assert named("demosaic_64", "method=G").endswith("_mosaic_noise0.001_p0.8_8nn_seed0")
+    assert named("demosaic_64", "method=G", "graph.neighbors=4").endswith("_mosaic_noise0.001_p0.8_seed0")
+    assert named("demosaic_64", "method=G", "graph.boundary=periodic").endswith("_p0.8_8nn_periodic_seed0")
+    assert named("demosaic_64", "graph.neighbors=4") == named("demosaic_64")          # el grafo solo cuenta con S
 
 
 # --------------------------------------------------------------------------
@@ -220,10 +222,10 @@ def test_build_operator_for_images():
         cfg = tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16"])
         op, hodge, S = tr.build_operator(cfg, "cpu")
         assert isinstance(op, op_class) and isinstance(hodge, ScalarHodge) and S is None
-        assert (hodge.neighbors, hodge.boundary) == (4, "open")
+        assert (hodge.neighbors, hodge.boundary) == (8, "open")
         op, _, S = tr.build_operator(tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16", "method=G"]), "cpu")
         assert isinstance(S, ChannelNullModes) and 0 < S.rank < 3 * 16 * 16
-        assert op(S.project(x)).abs().max() < (0.5 if task == "blur_64" else 1e-5)      # S vive en ker A (hasta el corte)
+        assert op(S.project(x)).abs().max() < (0.05 if task == "blur_64" else 1e-5)     # S vive en ker A (hasta el corte)
     _, hodge, S = tr.build_operator(tr.load_config(CONFIGS / "cs_64.yaml", [
         "data.size=16", "method=G", "graph.neighbors=8", "graph.boundary=periodic"]), "cpu")
     assert (hodge.neighbors, hodge.boundary, S.neighbors, S.boundary) == (8, "periodic", 8, "periodic")

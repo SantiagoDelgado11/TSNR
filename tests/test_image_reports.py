@@ -39,25 +39,30 @@ def test_report_has_range_null_and_component_errors(runs, tmp_path):
     test = {16: toy_images(40, 9)}
     table, files = ei.write_report(runs, tmp_path, "test", "cpu", fields=test)
     assert [f.name for f in files] == ["tabla_test.md", "tabla_test.yaml"] and all(f.exists() for f in files)
-    label = "demosaicing (Bayer) · 16 × 16 · ruido σ² = 0.0025"
+    label = "demosaicing (Bayer) · 16 × 16 · ruido σ = 0.05"
     assert set(table) == {(label, 32), (label, 96)}
     full = table[(label, 96)]
-    assert list(full) == ["A⁺y", "GSNR (L₀ de 4 vecinos; p = 0.5; red C = 8, relleno zeros)",
-                          "TSNR (red C = 8, relleno zeros)"]                            # referencia, GSNR, TSNR
-    gsnr, tsnr = (full[k] for k in list(full)[1:])
+    assert list(full) == ["A⁺y", "GSNR (L₀ de 8 vecinos; p = 0.8; red C = 8, relleno zeros)",
+                          "TSNR (red C = 8, relleno zeros)", "Techo de GSNR (L₀ de 8 vecinos; p = 0.8)",
+                          "Techo de la ec. 2"]                                          # referencia, métodos, techos
+    gsnr, tsnr, top_gsnr, top = (full[k] for k in list(full)[1:])
+    # los techos usan la imagen verdadera: acotan a su método, y el de la ec. 2 no tiene error en el espacio nulo
+    assert top["rmse_null"][0] < 1e-6 and top["psnr"][0] > max(tsnr["psnr"][0], top_gsnr["psnr"][0])
+    assert top_gsnr["psnr"][0] > gsnr["psnr"][0] and top_gsnr["rmse_null"][0] > 1e-3
+    assert abs(top["rmse_range"][0] - tsnr["rmse_range"][0]) < 1e-6 and top["n_params"][0] == 0
     assert gsnr["n"] == tsnr["n"] == 2 and tsnr["seeds"] == [0, 1] and full["A⁺y"]["n"] == 1
     for entry in full.values():
         assert set(IMAGE_NAMES) <= set(entry)
         rmse, rng, null = (entry[k][0] for k in ("rmse", "rmse_range", "rmse_null"))
         # por muestra rmse^2 = rango^2 + nulo^2; con las medias sobre el test, casi (no son aditivas)
         assert abs(rmse ** 2 - rng ** 2 - null ** 2) < 0.05 * rmse ** 2 and rng > 0      # hay ruido: rango > 0
-    assert list(table[(label, 32)]) == ["A⁺y", list(full)[2]]                           # A⁺y en todos los tamaños
+    assert list(table[(label, 32)]) == ["A⁺y", *list(full)[2:]]                         # A⁺y y techos, en todos los tamaños
     text = files[0].read_text(encoding="utf-8")
     for column in ("PSNR (dB)", "SSIM", "RMSE", "RMSE rango", "RMSE nulo", "nulo c", "nulo h"):
         assert column in text
     assert "±" in text and "§0.1" in text
     rows = yaml.safe_load(files[1].read_text(encoding="utf-8"))
-    assert len(rows) == 6 and sum(r["method"] == "B0" for r in rows) == 1
+    assert len(rows) == 8 and all(sum(r["method"] == m for r in rows) == 1 for m in ("B0", "TOP", "TOPG"))
     # las métricas quedan guardadas en cada corrida y se reutilizan
     again, _ = ei.write_report(runs, tmp_path, "test", "cpu", fields={16: None})
     assert again == table
@@ -78,12 +83,14 @@ def test_evaluate_run_matches_validation(tmp_path):
 
 def test_task_and_variant_labels():
     label = lambda task, *extra: ei.task(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
-    assert label("sr4_128") == "super-resolución ×4 · 128 × 128 · ruido σ² = 0.05"
-    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.5 · 64 × 64"
+    assert label("sr4_128") == "super-resolución ×4 · 128 × 128 · ruido σ = 0.001"
+    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.05 · 64 × 64"
     assert label("cs_64").startswith("Hadamard 10% · 64 × 64")
     name = lambda *extra: ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", list(extra)))
     assert name() == "TSNR" and name("method=B1") == "Red de espacio nulo"
-    assert name("method=G") == "GSNR (L₀ de 4 vecinos; p = 0.5)"
+    assert name("method=G") == "GSNR (L₀ de 8 vecinos; p = 0.8)"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", ["method=G"]), "TOPG") == "Techo de GSNR (L₀ de 8 vecinos; p = 0.8)"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml"), "TOP") == "Techo de la ec. 2"
     assert name("method=G", "graph.neighbors=8", "gsnr.p=0.3") == "GSNR (L₀ de 8 vecinos; p = 0.3)"
     assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml"), "B0") == "A⁺y"
 
@@ -116,9 +123,10 @@ def test_few_data_curve_and_figure(tmp_path):
     rows, files = fd.write_curve(config, jobs, tmp_path / "informe", "test", "cpu", fields={16: toy_images(40, 9)})
     assert [f.name for f in files] == [f"pocos_datos_{TASK}.md", f"pocos_datos_{TASK}.yaml", f"pocos_datos_{TASK}.png"]
     assert files[2].stat().st_size > 5000
-    assert {r["method"] for r in rows} == {"B0", "G", "T2"}
+    assert {r["method"] for r in rows} == {"B0", "G", "T2", "TOP", "TOPG"}
     lines, reference = fd.curve(rows, "psnr")
-    assert {m for m, _ in lines} == {"G", "T2"} and list(reference) == ["A⁺y"]
+    assert {m for m, _ in lines} == {"G", "T2"}
+    assert len(reference) == 3 and {"A⁺y", "Techo de la ec. 2"} <= set(reference)        # sin red: líneas horizontales
     assert all([p[0] for p in points] == [32, 96] for points in lines.values())
 
 

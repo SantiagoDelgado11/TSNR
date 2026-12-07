@@ -1,7 +1,15 @@
-# CelebA (imágenes RGB, k=0) con la configuración de GSNR (Gualdron-Hurtado et al.):
-# 10 000 imágenes de entrenamiento, particiones oficiales de validación y test,
-# ruido de varianza 0.05 en las medidas, UNetLeon de 4 niveles (C = 64), Adam
-# con tasa 1e-3 constante, 50 épocas y lotes de 32.
+# CelebA (imágenes RGB, k=0) con la configuración del código de GSNR
+# (`predict_sx.py` y `pnp_gnpn_deblur.py`): 10 000 imágenes de entrenamiento,
+# particiones oficiales de validación y test, UNetLeon de 4 niveles (C = 64),
+# Adam con tasa 1e-3 constante, 50 épocas y lotes de 32, grafo de 8 vecinos y
+# p = 0.8 (los de sus resultados sobre CelebA).
+#
+# Ruido: GSNR entrena sin ruido y reconstruye con desviación 0.001; aquí se usa
+# 0.001 en las dos fases. La ec. 2 deja las medidas como están, así que el ruido
+# pasa entero a la reconstrucción y pone un techo al PSNR: con varianza 0.05
+# (operator.noise_std=0.2236) ese techo son 13 dB en super-resolución y 18 dB en
+# demosaicing, haga lo que haga la red. `eval_images.py` lo enseña en la fila
+# «Techo de la ec. 2».
 #
 # Con k=0 la descomposición de Hodge solo tiene parte coexacta y armónica (la
 # media de cada canal): TSNR se reduce a GSNR y aquí no se esperan ganancias
@@ -25,7 +33,7 @@ data:
   root: null          # null = datasets/celeba
 
 operator:
-  noise_std: 0.2236   # sigma^2 = 0.05 (imágenes en [0, 1])
+  noise_std: 0.001    # desviación del ruido de las medidas (imágenes en [0, 1]); el sigma_noise de GSNR
 
 model:
   base_channel: 64
@@ -33,11 +41,13 @@ model:
   input: adjoint
 
 graph:
-  neighbors: 4
+  neighbors: 8        # grid_8nn, la variante por defecto de GSNR (4 = grid_4nn)
   boundary: open
 
 gsnr:
-  p: 0.5              # fracción de modos nulos en S (el valor por defecto de predict_sx.py)
+  p: 0.8              # fracción de modos nulos en S. GSNR barre 1.0, 0.8, 0.6, 0.4, 0.2, 0.1 y sus
+                      # resultados sobre CelebA usan 0.8. En un solo paso, lo que S deja fuera (1 - p)
+                      # no se reconstruye: «Techo de GSNR» en la tabla de eval_images.py
 
 train:
   epochs: 50

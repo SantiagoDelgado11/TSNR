@@ -248,20 +248,20 @@ def test_config_builds_the_filter_and_names_the_run():
     cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16"])
     op, hodge, S = tr.build_operator(cfg, "cpu")
     net = tr.build_net(cfg, op, hodge, S)
-    assert S is None and isinstance(net, heads.GSNRChebNet) and net.filter.degree == 20 and net.filter.lmax == 8.0
+    assert S is None and isinstance(net, heads.GSNRChebNet) and net.filter.degree == 20 and net.filter.lmax == 12.0
     assert isinstance(tr.build_loss(cfg, op, hodge).data, FilteredLoss)
     named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", *extra]))
-    assert named() == "GC_celeba_n128_tr10000_w64_zeros_sr4_noise0.2236_chebstepp0.5w0.5d20_seed0"
-    ladder = [named("cheb.laplacian=identity"), named(), named("graph.neighbors=8")]
-    assert ladder[0].endswith("_chebstepp0.5w0.5d20LI_seed0") and ladder[2].endswith("_chebstepp0.5w0.5d20_8nn_seed0")
+    assert named() == "GC_celeba_n128_tr10000_w64_zeros_sr4_noise0.001_chebstepp0.8w0.5d20_8nn_seed0"
+    ladder = [named("cheb.laplacian=identity"), named("graph.neighbors=4"), named()]    # L = I, 4 vecinos, 8 vecinos
+    assert ladder[0].endswith("_chebstepp0.8w0.5d20LI_seed0") and ladder[1].endswith("_chebstepp0.8w0.5d20_seed0")
     assert len(set(ladder)) == 3
-    assert named("cheb.laplacian=identity", "graph.neighbors=8") == ladder[0]          # con L = I el grafo no cuenta
+    assert named("cheb.laplacian=identity", "graph.neighbors=4") == ladder[0]          # con L = I el grafo no cuenta
     assert "_chebstep3.0w0.5d30_" in named("cheb.cutoff=3.0", "cheb.degree=30")
     assert "_chebstepp0.3w0.5d20_" in named("gsnr.p=0.3") and "_chebheat0.5d20_" in named("cheb.filter=heat")
     assert abs(net.filter.effective_p((C, N, N)) - cfg["gsnr"]["p"]) < 0.05           # el corte, calibrado al p de GSNR
-    eight = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16", "graph.neighbors=8"])
-    op8, hodge8, _ = tr.build_operator(eight, "cpu")
-    assert tr.build_net(eight, op8, hodge8).filter.lmax == 12.0
+    four = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16", "graph.neighbors=4"])
+    op4, hodge4, _ = tr.build_operator(four, "cpu")
+    assert tr.build_net(four, op4, hodge4).filter.lmax == 8.0
     one = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16", "cheb.laplacian=identity"])
     assert tr.build_net(one, *tr.build_operator(one, "cpu")[:2]).filter.laplacian is None
     # con los campos (k=1) el filtro va sobre L_1; el nombre de las demás corridas no cambia
