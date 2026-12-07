@@ -30,14 +30,21 @@ veces se aplica cada operador en una reconstrucción, con la columna «Óptimo»
 (ningún otro método da más PSNR con menos tiempo de inferencia). Los tiempos son
 del equipo donde se ejecuta este script; se guardan en `cost.yaml`, por equipo.
 
+Y al final, la comparativa visual de cada tarea (`comparativa_<tarea>_<split>.png`): las primeras
+imágenes de la partición en filas y, en columnas, el original, las medidas, `A⁺y` y la reconstrucción
+de cada método, con el PSNR y el SSIM de cada imagen debajo.
+
 Uso:
-    python eval_images.py                                  # tablas sobre test en docs/resultados/celeba/
-    python eval_images.py --no-cost                        # solo la calidad, sin medir el coste
+    python eval_images.py                                  # tablas y figuras sobre test en docs/resultados/celeba/
+    python eval_images.py --images 8                       # comparativa con 8 imágenes en vez de 4
+    python eval_images.py --no-cost --no-figures           # solo la tabla de calidad
     python eval_images.py --split val --report results/val_celeba
     python eval_images.py --run results/celeba/<corrida>   # una sola corrida, por pantalla
 """
 import argparse
+import textwrap
 import time
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -47,7 +54,7 @@ import yaml
 import train as tr
 from eval import load_run, mean_std
 from tsnr import cost as tc
-from tsnr.metrics import IMAGE_NAMES, count_parameters
+from tsnr.metrics import IMAGE_NAMES, IMAGE_RANGE, count_parameters, psnr, ssim
 
 RUNS = tr.ROOT / "results" / "celeba"
 REPORT = tr.ROOT / "docs" / "resultados" / "celeba"
@@ -62,6 +69,7 @@ HEADERS = {"psnr": "PSNR (dB)", "ssim": "SSIM", "rmse": "RMSE", "nrmse": "NRMSE"
            "rmse_null": "RMSE nulo", "nrmse_null": "NRMSE nulo", "nrmse_range": "NRMSE rango",
            "err_c": "err c", "err_h": "err h", "null_c": "nulo c", "null_h": "nulo h", "residual": "residuo"}
 DIGITS = {"psnr": 2}
+EXAMPLES = 4                                             # imágenes de la comparativa visual
 COST_BATCH = 32                                          # lote con el que se mide la inferencia (el de entrenamiento)
 # «Óptimo»: calidad (PSNR) frente a estos costes; (relativa, absoluta) = diferencia que cuenta como empate
 COST_CRITERIA = {"ms_per_image": (0.10, 0.0), "setup_seconds": (0.10, 1.0), "stored_mb": (0.10, 1.0)}
@@ -220,13 +228,16 @@ def run_cost(run, device, loaded=None, setup_seconds=None, batch=COST_BATCH, rep
     return saved[key], key
 
 
-def collect(out=RUNS, split="test", device="cuda", fields=None, runs=None, cost=False, cost_batch=COST_BATCH):
+def collect(out=RUNS, split="test", device="cuda", fields=None, runs=None, cost=False, cost_batch=COST_BATCH,
+            examples=0):
     """Evalúa las corridas de imágenes terminadas de `out` (o solo las de `runs`).
 
     -> filas {variant, method, task, size, n_train, seed, run, metrics, best_step}.
     `fields`: dict {lado: tensor} para no leer CelebA (tests).
     `cost`: añade a cada fila con método su coste computacional (`measure_cost` y, de la
     corrida, el tiempo y la memoria de entrenamiento) en la clave "cost".
+    `examples`: guarda en cada corrida sus primeras `examples` reconstrucciones (`run_examples`),
+    para la comparativa visual.
     """
     out, rows, reference_done, cache = Path(out), [], set(), dict(fields or {})
     wanted = None if runs is None else {Path(r).name for r in runs}
@@ -236,23 +247,31 @@ def collect(out=RUNS, split="test", device="cuda", fields=None, runs=None, cost=
         cfg = tr.read_run_config(run)
         with open(run / "summary.yaml", encoding="utf-8") as f:
             summary = yaml.safe_load(f)
-        stored, metrics, loaded, setup = run / f"metrics_{split}.yaml", None, None, None
+        stored, metrics, state, size = run / f"metrics_{split}.yaml", None, {"loaded": None, "setup": None}, cfg["data"]["size"]
+
+        def load(run=run, state=state):                      # una sola carga para todo: la S densa es cara
+            if state["loaded"] is None:
+                state["loaded"], state["setup"] = timed_load(run, device)
+            return state["loaded"]
+
+        def images(cfg=cfg, size=size):
+            if cache.get(size) is None:
+                cache[size] = tr.load_fields(cfg, split)
+            return cache[size]
         if stored.exists():
             with open(stored, encoding="utf-8") as f:
                 metrics = yaml.safe_load(f)
             if CEILING not in metrics or not all(set(IMAGE_NAMES) <= set(m) for m in metrics.values()):
                 metrics = None                               # guardadas por una versión anterior: se rehacen
         if metrics is None:
-            size = cfg["data"]["size"]
-            if size not in cache:
-                cache[size] = tr.load_fields(cfg, split)
             methods = (cfg["method"], REFERENCE, CEILING) + ((CEILING_G,) if cfg["method"] == "G" else ())
-            loaded, setup = timed_load(run, device)          # una sola carga para todos: la S densa es cara
-            metrics = {m: evaluate_run(run, split, m, device, cache[size], loaded=loaded) for m in methods}
+            metrics = {m: evaluate_run(run, split, m, device, images(), loaded=load()) for m in methods}
             with open(stored, "w", encoding="utf-8") as f:
                 yaml.safe_dump(metrics, f, sort_keys=False)
-        costs, where = run_cost(run, device, loaded, setup, cost_batch) if cost else ({}, None)
-        del loaded
+        if examples:
+            run_examples(run, split, device, images, examples, load)
+        costs, where = run_cost(run, device, state["loaded"], state["setup"], cost_batch) if cost else ({}, None)
+        state.clear()
         training = {"train_seconds": summary["seconds"], "train_steps": summary["steps_run"],
                     "train_gpu_peak_gb": summary.get("gpu_peak_gb")}
         label = task(cfg)
@@ -420,18 +439,153 @@ def cost_markdown(table):
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------
+# Comparativa visual
+# --------------------------------------------------------------------------
+
+@torch.no_grad()
+def run_examples(run, split="test", device="cuda", images=None, count=EXAMPLES, load=None):
+    """Las primeras `count` imágenes de `split` reconstruidas con la corrida `run`.
+
+    -> dict de tensores en CPU: `x` (originales), `x_hat` (el método de la corrida), `pinv` (A⁺y) y
+    `measured` (las medidas, si tienen forma de imagen; si no, un tensor vacío). Se guarda en
+    `examples_<split>.pt` y se reutiliza: la figura no vuelve a cargar la corrida.
+
+    images : imágenes de la partición (uint8 o float), o una función que las da; solo se usan si
+             no está guardado.
+    load   : función sin argumentos -> resultado de `load_run`, para compartir la carga.
+    """
+    stored = Path(run) / f"examples_{split}.pt"
+    if stored.exists():
+        saved = torch.load(stored, map_location="cpu", weights_only=True)
+        if saved["x"].shape[0] >= count:
+            return {k: v[:count] for k, v in saved.items()}
+    device = tr.pick_device(device)
+    cfg, model, op, _ = load() if load is not None else load_run(run, device)
+    x = tr.as_signal((images() if callable(images) else images)[:count].to(device))
+    gen = torch.Generator(device=device).manual_seed(0)
+    y = tr.measure(op, x, cfg["operator"]["noise_std"], gen)
+    saved = {"x": x, "x_hat": tr.reconstruct(cfg["method"], model.eval(), op, y), "pinv": op.pinv(y),
+             "measured": y if y.ndim == 4 else y.new_zeros(0)}
+    saved = {k: v.float().cpu() for k, v in saved.items()}
+    torch.save(saved, stored)
+    return saved
+
+
+def slug(text):
+    """Nombre de archivo a partir de una etiqueta: minúsculas, sin acentos ni símbolos."""
+    plain = unicodedata.normalize("NFKD", text.replace("×", "x")).encode("ascii", "ignore").decode()
+    return "_".join("".join(c if c.isalnum() else " " for c in plain.lower()).split())
+
+
+def comparison_columns(examples):
+    """Columnas de la figura a partir de {variante: ejemplos de `run_examples`}, en el orden de las claves.
+
+    -> lista de (título, imágenes (B, C, h, w), se le calculan métricas). Las medidas van como
+    columna aparte si tienen forma de imagen y no coinciden con A⁺y (en el mosaico coinciden).
+    """
+    first = next(iter(examples.values()))
+    x, pinv, measured = first["x"], first["pinv"], first["measured"]
+    columns = [("Original", x, False)]
+    if measured.numel() and measured.shape == x.shape and torch.allclose(measured, pinv, atol=1e-6):
+        columns.append(("Medidas = A⁺y", pinv, True))
+    else:
+        if measured.numel():
+            size = "" if measured.shape == x.shape else f" ({measured.shape[-2]} × {measured.shape[-1]})"
+            columns.append((f"Medidas{size}", measured, False))
+        columns.append(("A⁺y", pinv, True))
+    return columns + [(name, e["x_hat"], True) for name, e in examples.items()]
+
+
+def comparison_figure(examples, title, path):
+    """Dibuja la comparativa: una fila por imagen, una columna por método, con su PSNR y SSIM debajo.
+
+    Las métricas son las de la tabla (rango 1, reconstrucción sin recortar), aquí de cada imagen; para
+    dibujar, los valores se recortan a [0, 1].
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    columns = comparison_columns(examples)
+    x, n = columns[0][1], columns[0][1].shape[0]
+    fig, axs = plt.subplots(n, len(columns), figsize=(2.05 * len(columns), 2.38 * n + 0.75), squeeze=False)
+    for j, (name, images, scored) in enumerate(columns):
+        scores = list(zip(psnr(images, x, IMAGE_RANGE).tolist(), ssim(images, x, R=IMAGE_RANGE).tolist())) if scored else None
+        for i in range(n):
+            ax = axs[i, j]
+            ax.imshow(images[i].clamp(0, 1).permute(1, 2, 0).numpy(), interpolation="nearest")
+            ax.set_xticks([]), ax.set_yticks([])
+            for side in ax.spines.values():
+                side.set_visible(False)
+            if i == 0:
+                ax.set_title(textwrap.fill(name, 22), fontsize=8.5, color="#1a1a1a")
+            ax.set_xlabel(f"PSNR {scores[i][0]:.2f} dB\nSSIM {scores[i][1]:.3f}" if scored else " \n ",
+                          fontsize=8, color="#333333")
+    fig.suptitle(title, fontsize=10, color="#1a1a1a")
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
+    fig.savefig(path, dpi=150, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def comparison_figures(out=RUNS, report=REPORT, split="test", runs=None, count=EXAMPLES):
+    """Una figura por tarea y tamaño de entrenamiento con las corridas que tienen ejemplos guardados
+    (`run_examples`; los guarda `collect(..., examples=count)`). De cada método, la semilla más baja.
+
+    -> lista de (tarea, n_train, archivo).
+    """
+    out, report, groups = Path(out), Path(report), defaultdict(dict)
+    wanted = None if runs is None else {Path(r).name for r in runs}
+    for run in sorted(p for p in out.iterdir() if is_image_run(p)) if out.is_dir() else []:
+        if (wanted is not None and run.name not in wanted) or not (run / f"examples_{split}.pt").exists():
+            continue
+        cfg = tr.read_run_config(run)
+        with open(run / "summary.yaml", encoding="utf-8") as f:
+            summary = yaml.safe_load(f)
+        entry = (summary["seed"], cfg["method"], run)
+        name, group = variant(cfg), groups[(task(cfg), summary["n_train"])]
+        if name not in group or entry[0] < group[name][0]:
+            group[name] = entry
+    report.mkdir(parents=True, exist_ok=True)
+    figures = []
+    for (label, n), group in sorted(groups.items()):
+        rank = lambda name: (ORDER.index(group[name][1]) if group[name][1] in ORDER else len(ORDER), name)
+        examples = {name: run_examples(group[name][2], split, count=count) for name in sorted(group, key=rank)}
+        path = report / f"comparativa_{slug(label)}_n{n}_{split}.png"
+        comparison_figure(examples, f"{label} · {n} imágenes de entrenamiento · {split}", path)
+        figures.append((label, n, path))
+    return figures
+
+
+def figures_markdown(figures):
+    if not figures:
+        return ""
+    lines = ["# Comparativa visual", "",
+             "Las primeras imágenes de la partición: original, medidas, `A⁺y` (sin red) y la reconstrucción de "
+             "cada método, con el PSNR y el SSIM de esa imagen (los de la tabla son la media de toda la "
+             "partición). De cada método se enseña la semilla más baja.", ""]
+    for label, n, path in figures:
+        lines += [f"## {label} · {n} imágenes de entrenamiento", "", f"![{label}]({path.name})", ""]
+    return "\n".join(lines)
+
+
 def write_report(out=RUNS, report=REPORT, split="test", device="cuda", name="tabla", fields=None, runs=None,
-                 cost=False, cost_batch=COST_BATCH):
+                 cost=False, cost_batch=COST_BATCH, figures=0):
     """Evalúa todo y escribe la tabla (Markdown y YAML). -> (tabla, archivos).
 
     Con `cost`, el Markdown lleva detrás las tablas de coste computacional (`cost_table`).
+    Con `figures` = número de imágenes, se dibuja además la comparativa visual de cada tarea
+    (`comparison_figures`): sus PNG van al final de la lista de archivos y enlazados en el Markdown.
     """
     report = Path(report)
     report.mkdir(parents=True, exist_ok=True)
-    rows = collect(out, split, device, fields, runs, cost, cost_batch)
+    rows = collect(out, split, device, fields, runs, cost, cost_batch, figures)
     table = aggregate(rows)
     files = [report / f"{name}_{split}.md", report / f"{name}_{split}.yaml"]
+    drawn = comparison_figures(out, report, split, runs, figures) if figures else []
     text = markdown(table, split) + ("\n" + cost_markdown(cost_table(rows)) if cost else "")
+    text += "\n" + figures_markdown(drawn) if drawn else ""
+    files += [path for _, _, path in drawn]
     files[0].write_text(text, encoding="utf-8", newline="\n")
     with open(files[1], "w", encoding="utf-8") as f:
         yaml.safe_dump(rows, f, sort_keys=False, allow_unicode=True)
@@ -447,6 +601,8 @@ if __name__ == "__main__":
     parser.add_argument("--split", type=str, default="test", choices=["val", "test"])
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--no-cost", action="store_true", help="No mide el coste computacional")
+    parser.add_argument("--no-figures", action="store_true", help="No dibuja la comparativa visual")
+    parser.add_argument("--images", type=int, default=EXAMPLES, help="Imágenes de la comparativa visual")
     parser.add_argument("--cost-batch", type=int, default=COST_BATCH, help="Lote con el que se mide la inferencia")
     args = parser.parse_args()
     if args.run:
@@ -466,6 +622,7 @@ if __name__ == "__main__":
                       f"matrices {c['stored_mb']:.1f} MB | {tc.operations_text(c['operations'])}")
     else:
         table, files = write_report(args.out, args.report, args.split, args.device, args.name,
-                                    cost=not args.no_cost, cost_batch=args.cost_batch)
+                                    cost=not args.no_cost, cost_batch=args.cost_batch,
+                                    figures=0 if args.no_figures else args.images)
         print(files[0].read_text(encoding="utf-8"))
         print("archivos:\n  " + "\n  ".join(str(f) for f in files))

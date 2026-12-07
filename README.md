@@ -282,6 +282,28 @@ de operaciones contra las fórmulas.
     python eval_images.py --cost-batch 1        # coste de reconstruir de una en una
     python eval_images.py --no-cost             # solo la calidad
 
+### Comparativa visual
+
+`eval_images.py` dibuja además una figura por tarea
+(`docs/resultados/celeba/comparativa_<tarea>_n<imágenes>_<split>.png`,
+enlazada al final de la tabla): las primeras imágenes de la partición en filas
+y, en columnas, el original, las medidas, `A⁺y` (sin red) y la reconstrucción
+de cada método, con el PSNR y el SSIM de esa imagen debajo.
+
+- Las medidas se enseñan tal cual cuando tienen forma de imagen: la imagen de
+  baja resolución en super-resolución, la desenfocada en el desenfoque. En el
+  mosaico de Bayer coinciden con `A⁺y` y van en una sola columna; con Hadamard
+  no son una imagen y solo se enseña `A⁺y`.
+- El PSNR y el SSIM son los de la tabla (rango 1, sin recortar), pero de cada
+  imagen; la tabla da la media de toda la partición. Para dibujar, los valores
+  se recortan a [0, 1].
+- De cada método se enseña la semilla más baja, y todos reconstruyen las
+  mismas medidas. Las reconstrucciones quedan en `examples_<split>.pt` dentro
+  de cada corrida, así que volver a dibujar no recalcula nada.
+
+    python eval_images.py --images 8            # 8 imágenes en vez de 4
+    python eval_images.py --no-figures          # sin la figura
+
 ### GSNR-Chebyshev (§8)
 
 La S de GSNR son autovectores de `T = P_N L P_N`: una matriz de `HW × HW` por

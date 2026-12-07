@@ -68,6 +68,44 @@ def test_report_has_range_null_and_component_errors(runs, tmp_path):
     assert again == table
 
 
+def test_report_with_visual_comparison(runs, tmp_path):
+    """Una figura por tarea y tamaño: original, medidas, y cada método con el PSNR y el SSIM de cada imagen."""
+    test = {16: toy_images(40, 9)}
+    plain, _ = ei.write_report(runs, tmp_path / "sin", "test", "cpu", fields=test)
+    table, files = ei.write_report(runs, tmp_path / "con", "test", "cpu", fields=test, figures=3)
+    assert table == plain                                                   # dibujar no cambia la tabla
+    slug = "demosaicing_bayer_16_x_16_ruido_0_05"
+    assert [f.name for f in files[2:]] == [f"comparativa_{slug}_n32_test.png", f"comparativa_{slug}_n96_test.png"]
+    assert all(f.exists() and f.stat().st_size > 10_000 for f in files[2:])
+    text = files[0].read_text(encoding="utf-8")
+    assert "# Comparativa visual" in text and f"](comparativa_{slug}_n96_test.png)" in text
+    # lo que se dibuja: los ejemplos guardados en cada corrida, con la semilla más baja de cada método
+    x = test[16][:3].float() / 255
+    gsnr = next(p for p in sorted(runs.iterdir()) if p.name.startswith("G_") and p.name.endswith("seed0"))
+    tsnr = next(p for p in sorted(runs.iterdir()) if p.name.startswith("T2_") and "tr96" in p.name and p.name.endswith("seed0"))
+    examples = {"GSNR": ei.run_examples(gsnr, "test", count=3), "TSNR": ei.run_examples(tsnr, "test", count=3)}
+    for e in examples.values():
+        assert torch.equal(e["x"], x) and e["x_hat"].shape == x.shape
+        assert torch.allclose(e["measured"], e["pinv"])                     # mosaico: A⁺y son las propias medidas
+        assert torch.equal(e["pinv"], examples["GSNR"]["pinv"])             # mismas medidas para todos los métodos
+    columns = ei.comparison_columns(examples)
+    assert [(name, scored) for name, _, scored in columns] == [("Original", False), ("Medidas = A⁺y", True),
+                                                               ("GSNR", True), ("TSNR", True)]
+    # las métricas de la figura son las de la tabla, imagen a imagen
+    cfg, model, op, hodge = ei.load_run(tsnr, torch.device("cpu"))
+    y = tr.measure(op, x, cfg["operator"]["noise_std"], torch.Generator().manual_seed(0))
+    assert torch.allclose(examples["TSNR"]["x_hat"], model(y), atol=1e-6)
+    # con las medidas a otra resolución o sin forma de imagen cambian las columnas
+    low = {"m": {**examples["TSNR"], "measured": torch.rand(3, 3, 4, 4)}}
+    assert [c[0] for c in ei.comparison_columns(low)] == ["Original", "Medidas (4 × 4)", "A⁺y", "m"]
+    flat = {"m": {**examples["TSNR"], "measured": torch.zeros(0)}}
+    assert [c[0] for c in ei.comparison_columns(flat)] == ["Original", "A⁺y", "m"]
+    # pedir más imágenes de las guardadas las vuelve a calcular; sin corridas con ejemplos no hay figuras
+    assert ei.run_examples(tsnr, "test", "cpu", test[16], count=5)["x"].shape[0] == 5
+    assert ei.comparison_figures(tmp_path / "vacio", tmp_path / "nada") == [] and ei.figures_markdown([]) == ""
+    assert ei.slug("desenfoque gaussiano σ=1, corte 0.05 · 64 × 64") == "desenfoque_gaussiano_1_corte_0_05_64_x_64"
+
+
 def test_evaluate_run_matches_validation(tmp_path):
     cfg = train(tmp_path, "T2")
     run = next(tmp_path.iterdir())
