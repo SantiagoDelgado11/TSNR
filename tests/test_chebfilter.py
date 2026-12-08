@@ -274,8 +274,8 @@ def test_config_builds_the_filter_and_names_the_run():
 
 
 def test_128_needs_no_matrix():
-    """A 128 x 128 (n = 49 152) la S densa no se puede construir; el filtro sí, y cumple A x_hat = y."""
-    cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=G"])
+    """A 128 x 128 (n = 49 152) la S densa (p < 1) no se puede construir; el filtro sí, y cumple A x_hat = y."""
+    cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=G", "gsnr.p=0.8"])
     with pytest.raises(ValueError, match="GSNR-Chebyshev"):
         tr.build_operator(cfg, "cpu")
     cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "model.base_channel=4"])

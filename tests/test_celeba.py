@@ -225,20 +225,22 @@ def test_build_operator_for_images():
         op, hodge, S = tr.build_operator(cfg, "cpu")
         assert isinstance(op, op_class) and isinstance(hodge, ScalarHodge) and S is None
         assert (hodge.neighbors, hodge.boundary) == (8, "open")
-        op, _, S = tr.build_operator(tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16", "method=G"]), "cpu")
+        # la S densa de GSNR, con p < 1 (con el p = 1 de las tareas va sin matrices: más abajo)
+        dense = tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16", "method=G", "gsnr.p=0.8"])
+        op, _, S = tr.build_operator(dense, "cpu")
         assert isinstance(S, ChannelNullModes) and 0 < S.rank < 3 * 16 * 16
         assert op(S.project(x)).abs().max() < (0.05 if task == "blur_128" else 1e-5)     # S vive en ker A (hasta el corte)
     _, hodge, S = tr.build_operator(tr.load_config(CONFIGS / "cs_128.yaml", [
-        "data.size=16", "method=G", "graph.neighbors=8", "graph.boundary=periodic"]), "cpu")
+        "data.size=16", "method=G", "gsnr.p=0.8", "graph.neighbors=8", "graph.boundary=periodic"]), "cpu")
     assert (hodge.neighbors, hodge.boundary, S.neighbors, S.boundary) == (8, "periodic", 8, "periodic")
     with pytest.raises(ValueError):                                  # 3 no divide a 16
         tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", ["data.size=16", "operator.factor=3"]), "cpu")
     # el límite de la S densa se sube (o se baja) desde la configuración
     with pytest.raises(ValueError, match="gsnr.max_pixels=256"):
-        tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", ["data.size=16", "method=G", "gsnr.max_pixels=255"]),
-                          "cpu")
+        tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", ["data.size=16", "method=G", "gsnr.p=0.8",
+                                                                      "gsnr.max_pixels=255"]), "cpu")
     _, _, S = tr.build_operator(tr.load_config(CONFIGS / "sr4_128.yaml", [
-        "data.size=16", "method=G", "gsnr.max_pixels=256"]), "cpu")
+        "data.size=16", "method=G", "gsnr.p=0.8", "gsnr.max_pixels=256"]), "cpu")
     assert isinstance(S, ChannelNullModes)
     for bad in ("gsnr.max_pixels=0", "gsnr.max_pixels=2.5", "gsnr.max_pixels=mucho"):
         with pytest.raises(ValueError):
