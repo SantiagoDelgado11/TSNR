@@ -235,6 +235,18 @@ tareas van a 128 × 128 (GSNR trabaja a 64 × 64 en el desenfoque; con
 | `demosaic_128.yaml` | demosaicing, mosaico de Bayer RGGB | 128 × 128 |
 | `cs_128.yaml` | compressed sensing, primeras filas de Hadamard, m/n = 0.2 (GSNR usa 0.1: `operator.cs_ratio=0.1`) | 128 × 128 |
 
+Todo de una vez, GSNR frente a TSNR: las cuatro tareas, los dos métodos y tres
+semillas (24 corridas, cada una con su progreso en pantalla) y, al terminar,
+la evaluación con un paso y con el esquema iterativo:
+
+    python entrenar_celeba.py              # las 24 corridas y la evaluación
+    python entrenar_celeba.py --runs 8     # solo las 8 primeras: la semilla 0 completa
+    python entrenar_celeba.py --dry        # enseña el plan y lo que falta, sin entrenar
+
+Se puede repetir: lo terminado se salta y lo interrumpido continúa. Deja las
+corridas en `results/celeba128/` y los informes en `docs/resultados/celeba128/`.
+Corrida a corrida:
+
     python train.py --config configs/celeba/sr4_128.yaml --set method=T2       # TSNR
     python train.py --config configs/celeba/sr4_128.yaml --set method=GC       # GSNR-Chebyshev
     python train.py --config configs/celeba/demosaic_128.yaml --set method=G gsnr.max_pixels=16384   # GSNR (S densa)
