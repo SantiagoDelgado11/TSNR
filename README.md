@@ -68,8 +68,9 @@ primera vez que se usa `tsnr.data.cifar`).
 `eval.py` compara por defecto GSNR (`G`) con TSNR (`T2`, la ec. 2 con las tres
 cabezas), más `A⁺y` como referencia sin red; los demás métodos entrenados son
 variantes para aislar qué aporta cada pieza y entran con `--methods all`
-(igual que `experiments.py` entrena por defecto solo esos dos). Deja en
-`docs/resultados/`:
+(igual que `experiments.py` entrena por defecto solo esos dos). Si hay corridas
+del [TSNR propuesto](#tsnr-propuesto-un-filtro-espectral-por-tipo), salen
+también, en su propia fila. Deja en `docs/resultados/`:
 
 - `tabla_test.md`: NRMSE, PSNR, SSIM y el resto de métricas (media ±
   desviación entre semillas) y la diferencia TSNR − GSNR pareada por semilla,
@@ -136,6 +137,58 @@ semilla. Las tablas y figuras finales van a `docs/resultados/`; `eval.py`
 separa las corridas por operador y por red, así que las anteriores (espacio k,
 32 canales, relleno periódico) siguen leyéndose y no se mezclan con las nuevas.
 
+## TSNR propuesto: un filtro espectral por tipo
+
+En la ec. 2 todas las cabezas pasan por el mismo `P_N`, que es lineal: la suma
+se junta en una sola, `Σ_j P_N Π_j G_j = P_N G′`, y TSNR es una red de espacio
+nulo escrita de otra forma. `configs/TP.yaml` da a cada tipo de Hodge su propio
+filtro espectral, y entonces ya no se puede juntar:
+
+    x_hat = A^+ y + sum_j P_N h_j(T_j) Pi_j G_j(A^T y),     T_j = P_N Pi_j L_k Pi_j P_N
+
+| | reconstrucción | qué restringe la corrección |
+|---|---|---|
+| Red de espacio nulo | `A⁺y + P_N G` | nada |
+| GSNR | `A⁺y + SᵀS G` | la suavidad en un grafo, con autovectores |
+| TSNR | `A⁺y + Σ_j P_N Π_j G_j = A⁺y + P_N G′` | nada: las cabezas se juntan |
+| TSNR propuesto | `A⁺y + Σ_j P_N h_j(T_j) Π_j G_j` | un prior espectral por tipo, sin autovectores |
+
+- **`T_j`** usa solo la parte del laplaciano de su tipo
+  (`component_laplacian` en `tsnr/hodge/`): `L_g = d0 d0ᵀ` para el gradiente
+  (lo rugosa que es la divergencia), `L_c = d1ᵀ d1` para el rotacional. El
+  armónico es el núcleo del laplaciano (`L_h = 0`): esa cabeza no lleva filtro.
+- **`h_j`** es un polinomio de Chebyshev de `T_j` (grado `cheb.degree`), sin
+  autovectores ni matrices. Arranca como el escalón de GSNR, con el corte
+  calibrado **por tipo**: deja pasar la fracción `gsnr.p` de lo que esa cabeza
+  puede poner en el espacio nulo, `tr(Π_j F_j Π_j) / tr(Π_j P_N Π_j)`. Sus
+  coeficientes se aprenden con la red (`cheb.learnable`), así que cada tipo
+  termina con su propia forma; queda en el `summary.yaml` de la corrida
+  (`h_g`, `h_c`).
+- **`model.heads: auto`**: la física apaga tipos enteros. Con un campo
+  solenoidal (`data.kind: sol`, `Π_g x = 0`) la cabeza gradiente no existe.
+- `A x̂ = y` se cumple con cualquier filtro, como en la ec. 2.
+- **GSNR es el caso de un solo tipo.** Con k = 0 (imágenes) solo hay un tipo
+  con laplaciano, `T_c = P_N L_0 P_N`, y el filtro es el de
+  [GSNR-Chebyshev](#gsnr-chebyshev-8) más la cabeza de la media. Por eso en
+  CelebA esto no es un método nuevo (es `cheb.heads=true`); la diferencia está
+  en los campos en aristas (k = 1), donde hay dos tipos con filtro.
+
+Uso:
+
+    python train.py --config configs/TP.yaml --set data.kind=coupled
+    python experiments.py --grid main --methods G T2 TP --workers 2   # junto a cada corrida de TSNR, la del propuesto
+    python eval.py                                                    # fila «TSNR propuesto» y sus tablas pareadas
+
+El tronco y el método de entrenamiento son los de TSNR (`method: T2`): solo se
+añaden los 21 coeficientes de cada filtro. En los informes de `eval.py` esas
+corridas salen en su propia fila, «TSNR propuesto», con dos tablas pareadas por
+semilla: frente a GSNR y frente al TSNR de la ec. 2. Variantes para aislar qué
+aporta cada pieza: `cheb.learnable=false` (el escalón fijo), `model.heads=all`
+(sin apagar la cabeza gradiente) y `cheb.laplacian=graph` (el mismo `L_1` para
+todas las cabezas). Es más caro por paso que TSNR: con grado 20, 42
+aplicaciones de `P_N` por filtro. `tests/test_proposed.py` comprueba a 8 × 8,
+contra la autodescomposición densa, que cada filtro es `P_N h(T_j) P_N`.
+
 ## CelebA (imágenes, k = 0)
 
 Una imagen es una 0-cocadena: una señal en los vértices de la malla. Con k = 0
@@ -149,8 +202,8 @@ super-resolución, desenfoque y Hadamard la media de cada canal además se mide
 
 ### Datos
 
-    python -m tsnr.data.celeba --size 64 128               # comprueba los datos y guarda las imágenes redimensionadas
-    python -m tsnr.data.celeba --root D:/datos/celeba --size 64
+    python -m tsnr.data.celeba --size 128                  # comprueba los datos y guarda las imágenes redimensionadas
+    python -m tsnr.data.celeba --root D:/datos/celeba --size 128
 
 Se busca en `datasets/celeba` (o en `data.root`) la distribución oficial
 (`img_align_celeba/` con `list_eval_partition.txt` o `.csv`) o una carpeta por
@@ -166,24 +219,31 @@ oficiales de validación (se usan 1 000 para elegir el modelo) y test (entero).
 Cada tarea es un YAML de `configs/celeba/` que hereda de `base.yaml`, que
 sigue el código de GSNR (`predict_sx.py`, `pnp_gnpn_deblur.py`): U-Net de 4
 niveles con C = 64, Adam 1e-3 constante, 50 épocas, lotes de 32, 10 000
-imágenes, grafo de 8 vecinos, `p = 0.8` y ruido de desviación 0.001 en las
-medidas:
+imágenes, grafo de 8 vecinos y ruido de desviación 0.001 en las medidas. La S
+de GSNR va entera, `gsnr.p = 1`: `p` es la fracción de modos nulos que se
+conservan (`P = p · dim ker A` filas, el `S[:int(S.shape[0] * p)]` del código
+de GSNR), y con todos `SᵀS = P_N`, así que no queda nada del espacio nulo fuera
+del alcance de GSNR. Es su mejor configuración con el ruido de estas tareas;
+`--set gsnr.p=0.8` vuelve al valor de sus resultados publicados. Todas las
+tareas van a 128 × 128 (GSNR trabaja a 64 × 64 en el desenfoque; con
+`--set data.size=64` se vuelve a ese tamaño):
 
 | config | tarea | tamaño |
 |---|---|---|
 | `sr4_128.yaml` | super-resolución ×4 (media de bloques) | 128 × 128 |
-| `blur_64.yaml` | desenfoque gaussiano, σ = 1 (corte de `A⁺` en 0.05) | 64 × 64 |
-| `demosaic_64.yaml` | demosaicing, mosaico de Bayer RGGB | 64 × 64 |
-| `cs_64.yaml` | compressed sensing, primeras filas de Hadamard, m/n = 0.1 | 64 × 64 |
+| `blur_128.yaml` | desenfoque gaussiano, σ = 1 (corte de `A⁺` en 0.05) | 128 × 128 |
+| `demosaic_128.yaml` | demosaicing, mosaico de Bayer RGGB | 128 × 128 |
+| `cs_128.yaml` | compressed sensing, primeras filas de Hadamard, m/n = 0.2 (GSNR usa 0.1: `operator.cs_ratio=0.1`) | 128 × 128 |
 
     python train.py --config configs/celeba/sr4_128.yaml --set method=T2       # TSNR
     python train.py --config configs/celeba/sr4_128.yaml --set method=GC       # GSNR-Chebyshev
-    python train.py --config configs/celeba/demosaic_64.yaml --set method=G    # GSNR (S densa)
-    python train.py --config configs/celeba/blur_64.yaml --set method=T2 train.seed=1 data.n_train=2000
+    python train.py --config configs/celeba/demosaic_128.yaml --set method=G gsnr.max_pixels=16384   # GSNR (S densa)
+    python train.py --config configs/celeba/blur_128.yaml --set method=T2 train.seed=1 data.n_train=2000
     python eval_images.py                                  # tabla sobre test -> docs/resultados/celeba/
+    python pnp_images.py                                   # GSNR y TSNR dentro del algoritmo iterativo de GSNR
 
 Métodos sobre imágenes: `T2` (TSNR, cabezas c y h), `G` (GSNR con su S densa;
-a 128 × 128 hace falta `gsnr.max_pixels=16384`),
+a 128 × 128 hace falta `gsnr.max_pixels=16384`: ver [GSNR-Chebyshev](#gsnr-chebyshev-8)),
 `GC` (GSNR-Chebyshev) y `B1` (red de espacio nulo sin estructura). Las corridas
 van a `results/celeba/`. Con imágenes el presupuesto se da en épocas
 (`train.epochs`, `train.eval_epochs`) y los pasos salen de `n_train` y el lote.
@@ -212,7 +272,8 @@ verdadera (no son métodos, son cotas):
   falta para ser la imagen es solo el ruido del rango.
 - **Techo de GSNR**: `A⁺y + SᵀS x`, los coeficientes de S perfectos. Lo que le
   falta respecto al anterior es la parte del espacio nulo que S deja fuera
-  (la fracción `1 − p`), que en un solo paso no se reconstruye.
+  (la fracción `1 − p`), que en un solo paso no se reconstruye. Con `p = 1`
+  (el valor por defecto) los dos techos coinciden.
 
 Si un método queda cerca de su techo, entrenar más o cambiar la red no puede
 mejorarlo: lo que falta es ruido (primer techo) o es de `p` y del grafo
@@ -221,17 +282,18 @@ mejorarlo: lo que falta es ruido (primer techo) o es de `p` y del grafo
 **GSNR aquí es GSNR en un solo paso.** En su artículo, la red que predice
 `S x` es un regularizador dentro de un algoritmo iterativo (PnP-PGD con un
 denoiser, 800 a 1 000 iteraciones), y sus PSNR son los de ese algoritmo. En
-este repositorio todos los métodos reconstruyen en un paso con la ec. 2, y la
+`eval_images.py` todos los métodos reconstruyen en un paso con la ec. 2, y la
 fila de GSNR es `A⁺y + SᵀS G(Aᵀy)`: lo que S no cubre queda en cero. El grafo
 y `p` importan mucho en ese régimen (en demosaicing el grafo de 4 vecinos
-pierde varios dB frente al de 8).
+pierde varios dB frente al de 8). La comparación dentro del algoritmo
+iterativo está en [Reconstrucción iterativa](#reconstrucción-iterativa-plug-and-play).
 
-    python few_data.py --config configs/celeba/demosaic_64.yaml --methods T2 G        # n_train = 500 ... 10 000
+    python few_data.py --config configs/celeba/demosaic_128.yaml --methods T2 G --set gsnr.max_pixels=16384   # n_train = 500 ... 10 000
     python few_data.py --config configs/celeba/sr4_128.yaml --methods T2 GC --seeds 0 1 2
-    python few_data.py --config configs/celeba/demosaic_64.yaml --methods T2 G --dry  # solo lista las corridas
+    python few_data.py --config configs/celeba/demosaic_128.yaml --methods T2 G --dry                        # solo lista las corridas
 
-    python resolution_shift.py --run results/celeba/<corrida a 64> --size 128
-    python resolution_shift.py --run results/celeba/<corrida a 64> --size 128 --native results/celeba/<corrida a 128>
+    python resolution_shift.py --run results/celeba/<corrida a 128> --size 256
+    python resolution_shift.py --run results/celeba/<corrida a 128> --size 256 --native results/celeba/<corrida a 256>
 
 `few_data.py` entrena (lo que falte) con subconjuntos anidados de 500, 1 000,
 2 000, 5 000 y 10 000 imágenes y deja la curva y su tabla en
@@ -304,6 +366,62 @@ de cada método, con el PSNR y el SSIM de esa imagen debajo.
     python eval_images.py --images 8            # 8 imágenes en vez de 4
     python eval_images.py --no-figures          # sin la figura
 
+### Reconstrucción iterativa (plug-and-play)
+
+`pnp_images.py` pone a GSNR y a TSNR dentro del algoritmo iterativo de GSNR
+(`NPN_PGD` de `algos_dinv.py`; aquí `tsnr/pnp/pgd.py`, sin matrices), con los
+modelos ya entrenados: no se reentrena nada.
+
+    u       = x_k − τ [ Aᵀ(A x_k − y) + γ (Q x_k − n) ] − γ_g · L P_N L x_k / |L P_N L x_k|
+    x_{k+1} = D(u),          x_0 = el método en un paso = A⁺y + n
+
+- `n` es lo que la red predice del espacio nulo: una sola pasada, antes de
+  iterar. `Q` es el proyector sobre el subespacio donde vive esa predicción:
+  `SᵀS` en GSNR (su término `|S x − S G|²`) y `P_N` en TSNR. Es lo único que
+  cambia entre los dos métodos.
+- `D` es el denoiser de GSNR: el DnCNN de deepinv con los pesos «lipschitz»,
+  promediado sobre giros y reflejos (`tsnr/pnp/denoiser.py`). Los pesos (2,6 MB)
+  se descargan la primera vez de Hugging Face y quedan en la caché de
+  `torch.hub`; no hace falta instalar deepinv.
+- El término de grafo es el regularizador de GSNR, un paso de longitud fija.
+
+    python pnp_images.py                                   # GSNR y TSNR de results/celeba, 100 imágenes de test
+    python pnp_images.py --images 32 --iters 400           # más corto
+    python pnp_images.py --run results/celeba/<corrida>    # solo esas corridas
+    python pnp_images.py --gamma-graph 0                   # sin el regularizador de grafo
+    python pnp_images.py --weights-file dncnn.pth          # pesos del denoiser desde un archivo (sin conexión)
+
+Deja en `docs/resultados/celeba/` la tabla `pnp_test.md` y, por tarea,
+`pnp_curvas_<tarea>.png` (PSNR frente a la iteración) y
+`pnp_comparativa_<tarea>.png`. Filas de la tabla: `A⁺y`; **PnP (sin red)**, el
+algoritmo sin el término de la red ni el de grafo desde `A⁺y` (lo que da el
+denoiser solo); cada método en un paso; y cada método **+ PnP**, con lo que gana
+o pierde al iterar («Δ PSNR») y el máximo de su curva.
+
+- **Cuántas imágenes.** Cada iteración evalúa el denoiser 8 veces, así que se
+  reconstruyen las primeras `--images` del test (100 por defecto; el script de
+  GSNR enseña una), con las mismas medidas y el mismo ruido que
+  `eval_images.py`. Las filas «en un paso» de esta tabla son sobre esas
+  imágenes, no sobre el test entero.
+- **Parámetros.** Por defecto, los del script de desenfoque de GSNR: α = 1.5,
+  γ = 0.1, γ_g = 0.1, 800 iteraciones, DnCNN; los mismos en todas las tareas.
+  τ = α / |AᵀA|, y γ se da sobre el operador normalizado (el término de la red
+  avanza αγ por iteración). Sin eso, en la super-resolución por promedio
+  (|AᵀA| = 1/16, τ = 24) el mismo γ hace diverger la iteración. Para esa tarea
+  GSNR tiene otro script (`pnp_gnpn.py`: DRUNet, γ = 0.001 que decae, 1 000
+  iteraciones), que aquí no se reproduce.
+- **Qué cambia respecto a un paso.** El denoiser también toca el rango, así que
+  `A x̂ = y` deja de cumplirse («residuo» ya no es cero): es lo que permite
+  quitar ruido de las medidas, y también lo que puede estropear un rango que ya
+  estaba bien. Si la curva sube y luego baja (el máximo queda lejos del valor
+  final), sobran iteraciones para ese denoiser: la columna «Máx. de la curva»
+  lo enseña, pero se elige con la imagen verdadera y no es un resultado.
+- **GSNR-Chebyshev no entra**: su filtro no es un proyector y no tiene un
+  término equivalente.
+
+Lo que se guarda en cada corrida (`pnp_<split>.yaml`, `pnp_examples_<split>.pt`)
+se reutiliza mientras no cambien los parámetros.
+
 ### GSNR-Chebyshev (§8)
 
 La S de GSNR son autovectores de `T = P_N L P_N`: una matriz de `HW × HW` por
@@ -319,11 +437,13 @@ recurrencia de Chebyshev, memoria O(N). Por defecto `h` es el escalón de GSNR
 suavizado, con el corte calibrado (bisección sobre una traza estimada, sin
 autovalores) para que deje pasar la fracción `gsnr.p` del espacio nulo, igual
 que la S. `tests/test_chebfilter.py` comprueba a 16 × 16 que coincide con la
-autodescomposición densa.
+autodescomposición densa. Con `gsnr.p = 1` (el valor por defecto en CelebA) el
+corte queda por encima de todo el espectro y el filtro es `P_N`: para que
+filtre hay que darle un `p` menor.
 
-    python train.py --config configs/celeba/sr4_128.yaml --set method=GC cheb.laplacian=identity   # L = I
-    python train.py --config configs/celeba/sr4_128.yaml --set method=GC graph.neighbors=4         # L_0, 4 vecinos
-    python train.py --config configs/celeba/sr4_128.yaml --set method=GC                           # L_0, 8 vecinos
+    python train.py --config configs/celeba/sr4_128.yaml --set method=GC gsnr.p=0.8 cheb.laplacian=identity   # L = I
+    python train.py --config configs/celeba/sr4_128.yaml --set method=GC gsnr.p=0.8 graph.neighbors=4         # L_0, 4 vecinos
+    python train.py --config configs/celeba/sr4_128.yaml --set method=GC gsnr.p=0.8                           # L_0, 8 vecinos
 
 Esa es la escalera de ablación, con la misma implementación en los tres
 peldaños. Claves de `cheb`: `filter` (`step`, `heat`, `identity`), `cutoff`
@@ -359,7 +479,9 @@ Las mejoras que solo tienen sentido con campos en aristas (§1 apagar la cabeza
 gradiente cuando el dato no lo pide, §2 pérdidas físicas, §3.1 y la cabeza de
 mezcla de §7) necesitan los conjuntos P1/P2 de la guía (flujos reales en
 complejos), que este repositorio no tiene: no se han creado. Lo que sí existe
-sobre los campos sintéticos de CIFAR-10 es `T1`, TSNR sin la cabeza gradiente.
+sobre los campos sintéticos de CIFAR-10 es `T1`, TSNR sin la cabeza gradiente,
+y el [TSNR propuesto](#tsnr-propuesto-un-filtro-espectral-por-tipo), que la
+apaga solo cuando el campo es solenoidal y da a cada tipo su filtro.
 
 ## Referencia GSNR
 

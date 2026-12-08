@@ -36,8 +36,9 @@ def _targets(model, op, hodge):
         targets.append((hodge, "project", "Pi"))
     if model is not None:
         targets.append((model.unet, "forward", "net"))
-        if getattr(model, "S", None) is not None:
-            targets.append((model.S, "project", "STS"))
+        S = getattr(model, "S", None)
+        if S is not None and not getattr(S, "matrix_free", False):     # la S entera es P_N: se cuenta como tal
+            targets.append((S, "project", "STS"))
         filters = [getattr(model, "filter", None), *getattr(getattr(model, "layer", None), "filters", {}).values()]
         targets += [(f, "laplacian", "L") for f in filters if f is not None and f.laplacian is not None]
     return targets

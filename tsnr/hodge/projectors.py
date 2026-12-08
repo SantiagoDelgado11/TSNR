@@ -74,3 +74,21 @@ class TorusHodge(nn.Module):
     def laplacian(self, u):
         """L_1 u = d0 d0^T u + d1^T d1 u."""
         return d0(d0T(u)) + d1T(d1(u))
+
+    def component_laplacian(self, j, u):
+        """L_j u = Pi_j L_1 Pi_j u, la parte del laplaciano que ve el tipo j:
+
+            g  d0 d0^T   (laplaciano «hacia abajo»: mide lo rugosa que es la divergencia)
+            c  d1^T d1   (laplaciano «hacia arriba»: lo rugoso que es el rotacional)
+            h  0         (el espacio armónico es el núcleo de L_1)
+
+        Los tres suman L_1 y cada uno se anula fuera de su tipo, así que no hace
+        falta proyectar: sin FFT. Espectro en [0, `lmax`], como el de L_1.
+        """
+        if j == "g":
+            return d0(d0T(u))
+        if j == "c":
+            return d1T(d1(u))
+        if j == "h":
+            return torch.zeros_like(u)
+        raise ValueError(f"modo desconocido: {j!r}")

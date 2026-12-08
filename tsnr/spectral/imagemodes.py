@@ -16,6 +16,9 @@ distinto, así que solo se hace si se sube el límite a propósito (`max_dense`,
 `gsnr.max_pixels` en la configuración). El coste crece como (HW)^3: para ir
 más allá está el filtro polinomial sin matrices de `tsnr.spectral.chebfilter`
 (GSNR-Chebyshev).
+
+Con p = 1 no hace falta nada de eso: S es una base ortonormal de todo ker A y
+S^T S = P_N, sea cual sea el grafo. `FullNullModes` es esa S sin matrices.
 """
 import torch
 
@@ -150,6 +153,71 @@ class ChannelNullModes(LinearOperator):
     def energy(self, c):
         """||c||^2 por muestra (B,), con c = S x."""
         return c.pow(2).sum(dim=1)
+
+    def mse(self, x_hat, x):
+        """mean((S x_hat - S x)^2) sobre lote y coeficientes: la pérdida de GSNR."""
+        return self.energy(self.forward(x_hat) - self.forward(x)).mean() / self.rank
+
+
+class FullNullModes(LinearOperator):
+    """La S de GSNR entera (p = 1), sin matrices ni autovectores.
+
+    Con todos los modos nulos, S es una base ortonormal de ker A, así que
+    S^T S = P_N y el grafo ya no cuenta. Los coeficientes S x se dan en la base
+    de píxeles (`forward` = P_N x aplanado): tienen la misma energía que en
+    cualquier otra base ortonormal de ker A, de modo que la reconstrucción y la
+    pérdida de GSNR son las de `ChannelNullModes(..., p=1)` (comprobado en
+    `tests/test_celeba.py`), sin los 17 GB de RAM de la autodescomposición a
+    128 x 128 y sin guardar nada.
+
+    `rank` (= `n_null`, la dimensión de ker A) se calcula la primera vez que se
+    pide, como la traza de P_N.
+    """
+
+    matrix_free = True
+
+    def __init__(self, op, shape, channels, neighbors=4, boundary="open"):
+        super().__init__()
+        object.__setattr__(self, "_op", op)       # sin registrarlo: el modelo ya lo guarda, y S no añade nada
+        self.shape, self.channels = tuple(shape), channels
+        self.neighbors, self.boundary = neighbors, boundary
+        self.p, self.p_eff, self._rank = 1.0, 1.0, None
+
+    def forward(self, x):
+        return self._op.null_proj(x).reshape(x.shape[0], -1)
+
+    def adjoint(self, c):
+        return self._op.null_proj(c.reshape(c.shape[0], self.channels, *self.shape))
+
+    def pinv(self, c):
+        return self.adjoint(c)
+
+    def project(self, x):
+        """S^T S x = P_N x."""
+        return self._op.null_proj(x)
+
+    def energy(self, c):
+        """||c||^2 por muestra (B,), con c = S x."""
+        return c.pow(2).sum(dim=1)
+
+    @property
+    @torch.no_grad()
+    def rank(self):
+        if self._rank is None:
+            ref = next(self._op.buffers(), torch.zeros(1))
+            n, trace = self.channels * self.shape[0] * self.shape[1], 0.0
+            for s in range(0, n, 1024):
+                k = min(1024, n - s)
+                basis = torch.zeros(k, n, device=ref.device)
+                basis[torch.arange(k), torch.arange(s, s + k)] = 1.0
+                image = self._op.null_proj(basis.reshape(k, self.channels, *self.shape)).reshape(k, n)
+                trace += float(image[torch.arange(k), torch.arange(s, s + k)].double().sum())
+            self._rank = int(round(trace))
+        return self._rank
+
+    @property
+    def n_null(self):
+        return self.rank
 
     def mse(self, x_hat, x):
         """mean((S x_hat - S x)^2) sobre lote y coeficientes: la pérdida de GSNR."""

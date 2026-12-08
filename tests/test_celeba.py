@@ -16,10 +16,12 @@ from tsnr.operators.superres import Downsampling
 from tsnr.spectral.imagemodes import ChannelNullModes
 
 CONFIGS = tr.CONFIGS / "celeba"
-TASKS = {"sr4_128": ("sr", 128), "blur_64": ("blur", 64), "demosaic_64": ("mosaic", 64), "cs_64": ("cs", 64)}
+TASKS = {"sr4_128": ("sr", 128), "blur_128": ("blur", 128), "demosaic_128": ("mosaic", 128), "cs_128": ("cs", 128)}
 N_FILES, SPLIT = 24, {"train": 14, "val": 5, "test": 5}
+# Las pruebas usan la S de GSNR con p = 0.8: con el p = 1 de las tareas S^T S = P_N y no quedaría nada
+# que distinga a GSNR (techo propio, filtro paso bajo, parte del espacio nulo fuera de S).
 FAST = ["model.base_channel=8", "train.batch_size=16", "device=cpu", "data.size=16", "train.epochs=3",
-        "train.eval_epochs=1"]
+        "train.eval_epochs=1", "gsnr.p=0.8"]
 
 
 def write_images(folder, names, seed=0, size=(20, 26)):
@@ -65,7 +67,7 @@ def toy():
     return {"train": toy_images(128, 1), "val": toy_images(48, 2)}
 
 
-def config(tmp_path, task="blur_64", method="T2", *extra):
+def config(tmp_path, task="blur_128", method="T2", *extra):
     return tr.load_config(CONFIGS / f"{task}.yaml", [f"method={method}", *FAST, f"out={tmp_path.as_posix()}", *extra])
 
 
@@ -159,20 +161,20 @@ def test_missing_data_explains_how_to_place_them_by_hand(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------
 
 def test_task_configs_replicate_gsnr():
-    """10 000 imágenes, ruido 0.001, grafo de 8 vecinos, p = 0.8, UNetLeon C = 64, Adam 1e-3, 50 épocas, lotes de 32."""
+    """10 000 imágenes, ruido 0.001, grafo de 8 vecinos, S entera (p = 1), UNetLeon C = 64, Adam 1e-3, 50 épocas, lotes de 32."""
     for task, (operator, size) in TASKS.items():
         cfg = tr.load_config(CONFIGS / f"{task}.yaml")
         d, o, t = cfg["data"], cfg["operator"], cfg["train"]
         assert (d["dataset"], d["size"], d["n_pool"], d["resize"]) == ("celeba", size, 10000, "stretch")
         assert o["type"] == operator and o["noise_std"] == 0.001                 # el sigma_noise del código de GSNR
-        assert cfg["graph"] == {"neighbors": 8, "boundary": "open"} and cfg["gsnr"]["p"] == 0.8
-        assert cfg["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint"}
+        assert cfg["graph"] == {"neighbors": 8, "boundary": "open"} and cfg["gsnr"]["p"] == 1.0
+        assert cfg["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint", "heads": "all"}
         assert (t["epochs"], t["batch_size"], t["lr"], t["scheduler"]) == (50, 32, 0.001, "constant")
         assert tr.budget(cfg, 10000) == (50 * 312, 312) and cfg["out"] == "results/celeba"
     sr = tr.load_config(CONFIGS / "sr4_128.yaml")["operator"]
     assert (sr["factor"], sr["sr_mode"]) == (4, "average")
-    blur, cs = (tr.load_config(CONFIGS / f"{t}.yaml")["operator"] for t in ("blur_64", "cs_64"))
-    assert blur["sigma"] == 1.0 and blur["rcond"] == 0.05 and cs["cs_ratio"] == 0.1
+    blur, cs = (tr.load_config(CONFIGS / f"{t}.yaml")["operator"] for t in ("blur_128", "cs_128"))
+    assert blur["sigma"] == 1.0 and blur["rcond"] == 0.05 and cs["cs_ratio"] == 0.2
 
 
 def test_default_config_is_still_the_cifar_fields():
@@ -182,11 +184,11 @@ def test_default_config_is_still_the_cifar_fields():
 
 
 def test_budget_by_epochs():
-    cfg = tr.load_config(CONFIGS / "cs_64.yaml", ["train.epochs=4", "train.eval_epochs=2"])
+    cfg = tr.load_config(CONFIGS / "cs_128.yaml", ["train.epochs=4", "train.eval_epochs=2"])
     assert tr.budget(cfg, 1000) == (4 * 31, 62) and tr.budget(cfg, 20) == (4, 2)       # lote mayor que los datos
-    every = tr.load_config(CONFIGS / "cs_64.yaml", ["train.eval_epochs=null", "train.eval_every=50"])
+    every = tr.load_config(CONFIGS / "cs_128.yaml", ["train.eval_epochs=null", "train.eval_every=50"])
     assert tr.budget(every, 1000) == (50 * 31, 50)
-    lrs = {tr.learning_rate(tr.load_config(CONFIGS / "cs_64.yaml", ["train.scheduler=cosine"]), s, 100)
+    lrs = {tr.learning_rate(tr.load_config(CONFIGS / "cs_128.yaml", ["train.scheduler=cosine"]), s, 100)
            for s in (1, 51, 100)}
     assert len(lrs) == 3 and max(lrs) == 0.001
 
@@ -195,7 +197,7 @@ def test_bad_image_configs_are_rejected():
     for bad in ("operator.type=kspace", "operator.type=points", "method=T1", "method=B3", "data.resize=pad",
                 "train.epochs=0", "train.epochs=2.5", "data.dataset=imagenet"):
         with pytest.raises(ValueError):
-            tr.load_config(CONFIGS / "cs_64.yaml", [bad])
+            tr.load_config(CONFIGS / "cs_128.yaml", [bad])
     with pytest.raises(ValueError):
         tr.load_config(None, ["train.eval_epochs=1"])                                  # sin épocas
 
@@ -203,12 +205,12 @@ def test_bad_image_configs_are_rejected():
 def test_run_names_of_image_runs():
     named = lambda task, *extra: tr.run_name(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
     assert named("sr4_128") == "T2_celeba_n128_tr10000_w64_zeros_sr4_noise0.001_seed0"
-    assert named("cs_64", "data.n_train=500", "operator.noise_std=0").startswith("T2_celeba_n64_tr500_w64_zeros_cs0.1_seed")
-    assert "_celebacrop_" in named("blur_64", "data.resize=center_crop")
-    assert named("demosaic_64", "method=G").endswith("_mosaic_noise0.001_p0.8_8nn_seed0")
-    assert named("demosaic_64", "method=G", "graph.neighbors=4").endswith("_mosaic_noise0.001_p0.8_seed0")
-    assert named("demosaic_64", "method=G", "graph.boundary=periodic").endswith("_p0.8_8nn_periodic_seed0")
-    assert named("demosaic_64", "graph.neighbors=4") == named("demosaic_64")          # el grafo solo cuenta con S
+    assert named("cs_128", "data.n_train=500", "operator.noise_std=0").startswith("T2_celeba_n128_tr500_w64_zeros_cs0.2_seed")
+    assert "_celebacrop_" in named("blur_128", "data.resize=center_crop")
+    assert named("demosaic_128", "method=G").endswith("_mosaic_noise0.001_p1.0_8nn_seed0")
+    assert named("demosaic_128", "method=G", "graph.neighbors=4").endswith("_mosaic_noise0.001_p1.0_seed0")
+    assert named("demosaic_128", "method=G", "graph.boundary=periodic").endswith("_p1.0_8nn_periodic_seed0")
+    assert named("demosaic_128", "graph.neighbors=4") == named("demosaic_128")          # el grafo solo cuenta con S
 
 
 # --------------------------------------------------------------------------
@@ -216,7 +218,7 @@ def test_run_names_of_image_runs():
 # --------------------------------------------------------------------------
 
 def test_build_operator_for_images():
-    expected = {"sr4_128": Downsampling, "blur_64": GaussianBlur, "demosaic_64": PointSampling, "cs_64": HadamardCS}
+    expected = {"sr4_128": Downsampling, "blur_128": GaussianBlur, "demosaic_128": PointSampling, "cs_128": HadamardCS}
     x = tr.as_signal(toy_images(4, 0))
     for task, op_class in expected.items():
         cfg = tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16"])
@@ -225,8 +227,8 @@ def test_build_operator_for_images():
         assert (hodge.neighbors, hodge.boundary) == (8, "open")
         op, _, S = tr.build_operator(tr.load_config(CONFIGS / f"{task}.yaml", ["data.size=16", "method=G"]), "cpu")
         assert isinstance(S, ChannelNullModes) and 0 < S.rank < 3 * 16 * 16
-        assert op(S.project(x)).abs().max() < (0.05 if task == "blur_64" else 1e-5)     # S vive en ker A (hasta el corte)
-    _, hodge, S = tr.build_operator(tr.load_config(CONFIGS / "cs_64.yaml", [
+        assert op(S.project(x)).abs().max() < (0.05 if task == "blur_128" else 1e-5)     # S vive en ker A (hasta el corte)
+    _, hodge, S = tr.build_operator(tr.load_config(CONFIGS / "cs_128.yaml", [
         "data.size=16", "method=G", "graph.neighbors=8", "graph.boundary=periodic"]), "cpu")
     assert (hodge.neighbors, hodge.boundary, S.neighbors, S.boundary) == (8, "periodic", 8, "periodic")
     with pytest.raises(ValueError):                                  # 3 no divide a 16
@@ -247,13 +249,13 @@ def test_every_image_method_has_the_same_network():
     """UNetLeon(3, C) con una 1x1 final de 6 canales: dos cabezas (c, h) de 3 canales."""
     counts = set()
     for method in tr.IMAGE_METHODS:
-        cfg = tr.load_config(CONFIGS / "cs_64.yaml", ["data.size=16", f"method={method}", "model.base_channel=8"])
+        cfg = tr.load_config(CONFIGS / "cs_128.yaml", ["data.size=16", f"method={method}", "model.base_channel=8"])
         op, hodge, S = tr.build_operator(cfg, "cpu")
         net = tr.build_net(cfg, op, hodge, S)
         assert net.channels == 3 and net.head_modes == ("c", "h") and net.unet.conv_last.out_channels == 6
         counts.add(count_parameters(net))
     assert len(counts) == 1
-    full = tr.load_config(CONFIGS / "cs_64.yaml", ["data.size=16"])
+    full = tr.load_config(CONFIGS / "cs_128.yaml", ["data.size=16"])
     op, hodge, _ = tr.build_operator(full, "cpu")
     # la UNetLeon(3, 64) de GSNR: la de 2 canales (7 782 402) más 576 de la primera convolución y 65 de la
     # última; con 6 salidas en vez de 3, otros 195
@@ -261,7 +263,7 @@ def test_every_image_method_has_the_same_network():
 
 
 def test_load_fields_reads_celeba(dataset):
-    cfg = tr.load_config(CONFIGS / "cs_64.yaml", [f"data.root={dataset.as_posix()}", "data.size=16",
+    cfg = tr.load_config(CONFIGS / "cs_128.yaml", [f"data.root={dataset.as_posix()}", "data.size=16",
                                                   "data.n_pool=12", "data.n_val=4", "data.n_test=null"])
     sizes = {s: tr.load_fields(cfg, s) for s in ("train", "val", "test")}
     assert {s: tuple(x.shape) for s, x in sizes.items()} == {
@@ -278,7 +280,7 @@ def test_trains_on_images(tmp_path, task, method):
     assert all(set(f"val_{k}" for k in IMAGE_NAMES) <= set(h) for h in history)
     assert all(np.isfinite(h["val_loss"]) for h in history)
     last = history[-1]
-    if task != "blur_64":
+    if task != "blur_128":
         assert last["val_residual"] < 1e-4 and last["val_nrmse_range"] < 1e-4     # A x_hat = y: solo cambia ker A
     assert abs(last["val_rmse"] ** 2 - last["val_rmse_null"] ** 2 - last["val_rmse_range"] ** 2) < 1e-6
     run = next(tmp_path.iterdir())
@@ -291,7 +293,7 @@ def test_trains_on_images(tmp_path, task, method):
 def test_image_training_learns_and_resumes(tmp_path):
     """Con el mosaico la red rellena los dos canales que faltan en cada píxel: baja de A^+ y."""
     extra = ["operator.noise_std=0.0", "train.epochs=40", "train.eval_epochs=10", "train.lr=0.003"]
-    cfg = config(tmp_path, "demosaic_64", "T2", *extra)
+    cfg = config(tmp_path, "demosaic_128", "T2", *extra)
     history = tr.fit(cfg, toy())
     assert [h["step"] for h in history] == [80, 160, 240, 320]
     assert history[-1]["val_loss"] < 0.5 * history[0]["val_loss"]
@@ -310,3 +312,58 @@ def test_noise_shows_up_in_the_range_and_not_in_the_null_space(tmp_path):
     assert set(clean) == set(IMAGE_NAMES) and clean["nrmse_range"] < 1e-6 and noisy["nrmse_range"] > 0.05
     assert abs(noisy["nrmse_null"] - clean["nrmse_null"]) < 1e-6 and abs(clean["nrmse_null"] - 1) < 1e-6
     assert noisy["psnr"] < clean["psnr"]
+
+
+@pytest.mark.parametrize("task", sorted(TASKS))
+def test_with_the_whole_s_gsnr_and_tsnr_reach_the_same_reconstructions(task):
+    """p = 1, el valor de las tareas: S^T S = P_N. A GSNR no le queda nada del espacio nulo fuera de su
+    alcance, es la red de espacio nulo, y TSNR con las dos cabezas iguales da esa misma reconstrucción.
+    Por eso la S entera va sin matrices (`FullNullModes`): es la densa con p = 1, sin autodescomponer nada."""
+    from tsnr.layer import TSNRLayer
+    from tsnr.losses import CoefficientLoss
+    from tsnr.spectral.imagemodes import FullNullModes
+    cfg = tr.load_config(CONFIGS / f"{task}.yaml", ["method=G", "data.size=16", "operator.noise_std=0", "device=cpu",
+                                                    "model.base_channel=8"])
+    assert cfg["gsnr"]["p"] == 1.0
+    op, hodge, S = tr.build_operator(cfg, "cpu")
+    assert isinstance(S, FullNullModes) and S.matrix_free and list(S.buffers()) == [] and S.p_eff == 1.0
+    dense = ChannelNullModes(op, (16, 16), 3, 1.0, 8, "open")           # la de GSNR: autovectores de P_N L P_N
+    assert S.rank == S.n_null == dense.rank == dense.n_null
+    x, g = (toy_images(4, seed).float() / 255 for seed in (3, 4))
+    assert (dense.project(g) - op.null_proj(g)).abs().max() < 1e-4 and (S.project(g) - dense.project(g)).abs().max() < 1e-4
+    assert (S.adjoint(S(g)) - S.project(g)).abs().max() < 1e-5
+    assert torch.allclose(S.energy(S(g)), dense.energy(dense(g)), rtol=1e-4)        # misma energía en otra base
+    assert float(CoefficientLoss(S)(g, x)) == pytest.approx(float(CoefficientLoss(dense)(g, x)), rel=1e-4)
+    assert float(S.mse(g, x)) == pytest.approx(float(dense.mse(g, x)), rel=1e-4)
+    y = op(x)
+    # misma red, mismos pesos: la reconstrucción de GSNR no cambia
+    torch.manual_seed(0)
+    free = tr.build_net(cfg, op, hodge, S)
+    torch.manual_seed(0)
+    full = tr.build_net(cfg, op, hodge, dense)
+    assert list(free.state_dict()) == list(full.state_dict())
+    with torch.no_grad():
+        assert (free(y) - full(y)).abs().max() < 1e-4
+    tsnr = TSNRLayer(op, hodge)(y, {"c": g, "h": g})                     # TSNR con la misma salida en las dos cabezas
+    assert (op.pinv(y) + S.project(g) - tsnr).abs().max() < 1e-4
+    # con menos modos no: lo que S deja fuera no lo alcanza GSNR, y ahí sí hace falta la matriz
+    less = tr.build_operator(tr._merge(cfg, {"gsnr": {"p": 0.5}}), "cpu")[2]
+    assert isinstance(less, ChannelNullModes) and less.rank < S.rank
+    assert (less.project(g) - op.null_proj(g)).abs().max() > 1e-2
+
+
+def test_the_whole_s_needs_no_dense_matrix_at_128():
+    """A 128 x 128 la S densa pide subir `gsnr.max_pixels` (17 GB de RAM); la entera, nada."""
+    from tsnr import cost as tc
+    from tsnr.spectral.imagemodes import FullNullModes
+    cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=G", "device=cpu", "model.base_channel=8"])
+    op, hodge, S = tr.build_operator(cfg, "cpu")
+    assert isinstance(S, FullNullModes) and S.rank == 3 * (128 * 128 - 32 * 32)
+    with pytest.raises(ValueError, match="max_pixels"):
+        tr.build_operator(tr._merge(cfg, {"gsnr": {"p": 0.8}}), "cpu")
+    model = tr.build_net(cfg, op, hodge, S)
+    assert tc.stored_bytes(model) == tc.stored_bytes(op)                 # no guarda ninguna matriz
+    y = op(torch.rand(2, 3, 128, 128))
+    with torch.no_grad(), tc.count_operations(model, op, hodge) as counts:
+        out = model(y)
+    assert counts["STS"] == 0 and counts["PN"] == 1 and (op(out) - y).abs().max() < 1e-5

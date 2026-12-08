@@ -25,8 +25,8 @@ mismas funciones a otro n. En esos dos casos el desplazamiento cambia también
 el problema, no solo la malla.
 
 Uso:
-    python resolution_shift.py --run results/celeba/<corrida a 64> --size 128
-    python resolution_shift.py --run <a> <b> --size 128 --native results/celeba/<corrida a 128>
+    python resolution_shift.py --run results/celeba/<corrida a 128> --size 256
+    python resolution_shift.py --run <a> <b> --size 256 --native results/celeba/<corrida a 256>
 """
 import argparse
 from pathlib import Path

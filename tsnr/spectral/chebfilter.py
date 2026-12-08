@@ -30,6 +30,19 @@ autovalores, así que la calibración también es sin matrices.
 
 Con `learnable=True` los coeficientes de Chebyshev son parámetros (§7): la
 forma del filtro se aprende con el resto de la red, partiendo de `h`.
+
+Filtro por tipo (`laplacian="component"`, el TSNR propuesto). Cada cabeza j de
+TSNR lleva el suyo, sobre la parte del laplaciano que ve su tipo:
+
+    x_hat = A^+ y + sum_j P_N h_j(T_j) Pi_j G_j,      T_j = P_N Pi_j L_k Pi_j P_N
+
+con L_g = d0 d0^T y L_c = d1^T d1 en las aristas (k = 1). Mientras todas las
+cabezas pasan por el mismo P_N, la suma se junta en una sola (P_N G') y TSNR es
+una red de espacio nulo; con un h_j(T_j) distinto por tipo ya no se puede
+juntar. P_N h(T_j) v = P_N h(T_j) P_N v (T_j empieza y acaba en P_N), así que
+es la misma clase `ChebNullFilter` con otro laplaciano. Con k = 0 solo hay un
+tipo con laplaciano (L_c = L_0): el filtro es el de GSNR-Chebyshev, y GSNR
+queda como el caso de un solo tipo.
 """
 import copy
 
@@ -39,7 +52,7 @@ from torch import nn
 from tsnr.spectral.chebyshev import cheb_apply, cheb_coeffs
 
 FILTERS = ("heat", "step", "identity")
-LAPLACIANS = ("graph", "identity")
+LAPLACIANS = ("graph", "identity", "component")
 
 
 def filter_function(kind="heat", tau=0.5, cutoff=2.0, width=0.5):
@@ -125,9 +138,13 @@ class ChebNullFilter(nn.Module):
 
 
 @torch.no_grad()
-def calibrate_cutoff(op, laplacian, lmax, p, shape, width=0.5, degree=20, probes=8, iters=14, seed=0):
+def calibrate_cutoff(op, laplacian, lmax, p, shape, width=0.5, degree=20, probes=8, iters=14, seed=0, project=None):
     """Corte del filtro `step` con el que deja pasar la fracción `p` del espacio nulo:
     tr(F) / tr(P_N) = p, el `p` de GSNR.
+
+    `project`: función z -> Pi_j z. Con ella la fracción se mide sobre lo que una cabeza de tipo j
+    puede poner en el espacio nulo, tr(Pi_j F Pi_j) / tr(Pi_j P_N Pi_j): es la calibración de un
+    filtro por tipo, que solo ve vectores P_N Pi_j G.
 
     Bisección sobre el corte (la fracción crece con él), con la traza estimada
     por Hutchinson sobre `probes` vectores fijos. Se hace en CPU y float64 con
@@ -144,6 +161,8 @@ def calibrate_cutoff(op, laplacian, lmax, p, shape, width=0.5, degree=20, probes
     lmax = 1.0 if laplacian is None else float(lmax)
     gen = torch.Generator().manual_seed(seed)
     z = (torch.randint(0, 2, (probes, *shape), generator=gen) * 2 - 1).double()
+    if project is not None:
+        z = project(z)
     null = float((z * op.null_proj(z)).sum())
     lo, hi = -4 * width, lmax + 4 * width                 # en los extremos el filtro es ~0 y ~1
     for _ in range(iters):
@@ -157,21 +176,34 @@ def calibrate_cutoff(op, laplacian, lmax, p, shape, width=0.5, degree=20, probes
 
 
 def build_filter(op, hodge, laplacian="graph", kind="heat", tau=0.5, cutoff="auto", width=0.5, degree=20,
-                 learnable=False, p=0.5, shape=None):
+                 learnable=False, p=0.5, shape=None, mode=None):
     """`ChebNullFilter` sobre el laplaciano de la descomposición de Hodge `hodge`
-    (L_0 del grafo con k = 0, L_1 con k = 1) o sobre la identidad.
+    (L_0 del grafo con k = 0, L_1 con k = 1), sobre la identidad o, con
+    `laplacian="component"`, sobre la parte del laplaciano del tipo `mode`
+    (L_j = Pi_j L Pi_j, `hodge.component_laplacian`): el filtro de la cabeza j.
 
     Con `kind="step"` y `cutoff="auto"` el corte se calibra para dejar pasar la
     fracción `p` del espacio nulo (`calibrate_cutoff`), y hace falta `shape`,
-    la forma (C, H, W) de la señal.
+    la forma (C, H, W) de la señal. En un filtro por tipo esa fracción se mide
+    sobre lo que la cabeza j puede poner en el espacio nulo, así que cada tipo
+    sale con su propio corte.
     """
     if laplacian not in LAPLACIANS:
         raise ValueError(f"laplaciano desconocido: {laplacian!r} (opciones: {LAPLACIANS})")
-    lap, lmax = (None, 1.0) if laplacian == "identity" else (hodge.laplacian, hodge.lmax)
+    project = None
+    if laplacian == "component":
+        if mode not in getattr(hodge, "modes", ()):
+            raise ValueError(f"el laplaciano por tipo necesita el tipo de la cabeza (uno de "
+                             f"{getattr(hodge, 'modes', ())}): {mode!r}")
+        lap, lmax = (lambda v, j=mode: hodge.component_laplacian(j, v)), hodge.lmax
+        on_cpu = copy.deepcopy(hodge).cpu()                 # la calibración va en CPU
+        project = lambda z, j=mode: on_cpu.project(j, z)
+    else:
+        lap, lmax = (None, 1.0) if laplacian == "identity" else (hodge.laplacian, hodge.lmax)
     if kind == "step" and cutoff == "auto":
         if shape is None:
             raise ValueError("calibrar el corte (cutoff='auto') necesita la forma (C, H, W) de la señal")
-        cutoff = calibrate_cutoff(op, lap, lmax, p, shape, width, degree)
+        cutoff = calibrate_cutoff(op, lap, lmax, p, shape, width, degree, project=project)
     h = filter_function(kind, tau, cutoff, width)
     filt = ChebNullFilter(op, lap, lmax, h, degree, learnable)
     filt.cutoff = float(cutoff) if kind == "step" else None

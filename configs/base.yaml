@@ -37,6 +37,8 @@ model:                # la red de GSNR
   base_channel: 64    # ancho C de UNetLeon (GSNR usa 64)
   padding: zeros      # zeros (GSNR) | circular (periódico, como el toro)
   input: adjoint      # lo que ve la red: adjoint = A^T y (GSNR) | pinv = A^+ y
+  heads: all          # T2: all = las tres cabezas | auto = la física apaga tipos enteros: sin cabeza
+                      #     gradiente cuando el campo es solenoidal (data.kind: sol), donde Pi_g x = 0
 
 loss:
   weights: {g: 1.0, c: 1.0, h: 1.0}
@@ -55,7 +57,9 @@ gsnr:                 # solo para el método G
 
 cheb:                 # filtro polinomial sin matrices F = P_N h(T) P_N, T = P_N L P_N.
                       # Es la S de GSNR sin autovectores (method: GC, GSNR-Chebyshev)
-  laplacian: graph    # graph: L de la descomposición (L_0 del grafo en imágenes, L_1 en el toro) | identity: L = I
+  laplacian: graph    # graph: L de la descomposición (L_0 del grafo en imágenes, L_1 en el toro) | identity: L = I |
+                      # component (solo con heads): cada cabeza j filtra con su parte del laplaciano,
+                      #   T_j = P_N Pi_j L Pi_j P_N (L_g = d0 d0^T, L_c = d1^T d1): el TSNR propuesto, configs/TP.yaml
   filter: step        # step: el escalón de GSNR, suavizado | heat: exp(-tau l) | identity: h = 1
   cutoff: auto        # step: autovalor de corte. auto = se calibra para que el filtro deje pasar la fracción
                       #       gsnr.p del espacio nulo, como la S de GSNR (el espectro de L está en [0, 8],

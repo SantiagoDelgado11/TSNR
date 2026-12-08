@@ -54,7 +54,7 @@ from tsnr.hodge.scalar import ScalarHodge
 from tsnr.losses import (REG_MODES, WEIGHTINGS, CoefficientLoss, FilteredLoss, HodgeNullLoss, NullLoss, SmoothReg,
                          TotalLoss, component_variances)
 from tsnr.metrics import MetricMeter, count_parameters, signal_metrics
-from tsnr.models.heads import INPUTS, SOLENOIDAL, TRAINED, build_model, reconstruct
+from tsnr.models.heads import INPUTS, TRAINED, build_model, reconstruct
 from tsnr.operators.blur import GaussianBlur
 from tsnr.operators.hadamard import HadamardCS
 from tsnr.operators.kspace import KSpaceMask, random_mask, variable_density_mask
@@ -62,7 +62,7 @@ from tsnr.operators.sampling import PointSampling, bayer_mask, mosaic_mask, rand
 from tsnr.operators.superres import Downsampling
 from tsnr.spectral import chebfilter
 from tsnr.spectral.graphmodes import BOUNDARIES, GraphNullModes
-from tsnr.spectral.imagemodes import ChannelNullModes
+from tsnr.spectral.imagemodes import ChannelNullModes, FullNullModes
 from tsnr.spectral.nullmodes import SmoothNullModes
 
 ROOT = Path(__file__).resolve().parent
@@ -71,6 +71,7 @@ OPERATORS = ("blur", "sr", "mosaic", "cs", "kspace", "points")
 DATASETS = ("cifar", "celeba")
 IMAGE_OPERATORS = ("blur", "sr", "mosaic", "cs")       # los modelos directos de GSNR, sobre imágenes
 FILTERED_HEADS = ("T1", "T2")                          # métodos cuyas cabezas admiten un filtro h_j(T)
+HEADS = ("all", "auto")                                # model.heads: todas, o las que deja la física del dato
 IMAGE_METHODS = ("B1", "T2", "G", "GC")                # con k=0 no hay cabeza gradiente que apagar (B3, T1)
 # Valor que tenían, cuando aún no existían como opción, las claves que hoy
 # tienen otro valor por defecto: así se leen las corridas guardadas antes.
@@ -146,6 +147,13 @@ def validate(cfg):
     if ch["heads"] and cfg["method"] not in FILTERED_HEADS:
         raise ValueError(f"cheb.heads pone un filtro en cada cabeza de TSNR {FILTERED_HEADS}; "
                          f"el método {cfg['method']} no tiene cabezas por modo")
+    if ch["laplacian"] == "component" and not ch["heads"]:
+        raise ValueError("cheb.laplacian=component da a cada cabeza de TSNR la parte del laplaciano de su tipo: "
+                         "necesita cheb.heads=true con T1 o T2")
+    if cfg["model"]["heads"] not in HEADS:
+        raise ValueError(f"model.heads desconocido: {cfg['model']['heads']!r} (opciones: {HEADS})")
+    if cfg["model"]["heads"] != "all" and cfg["method"] != "T2":
+        raise ValueError(f"model.heads elige las cabezas de TSNR (T2); el método {cfg['method']} no las tiene")
     if ch["learnable"] and not (cfg["method"] == "GC" or ch["heads"]):
         raise ValueError("cheb.learnable necesita un filtro que aprender: method=GC, o cheb.heads=true con T1 o T2")
     if cfg["loss"]["weighting"] not in WEIGHTINGS:
@@ -298,7 +306,8 @@ def build_operator(cfg, device):
 def build_image_operator(cfg, device):
     """`build_operator` para imágenes (k=0): los cuatro modelos directos de GSNR
     canal a canal, la descomposición de Hodge de 0-cocadenas y, para G, la S
-    densa de GSNR sobre el grafo de `graph` (una autodescomposición por canal)."""
+    de GSNR: densa sobre el grafo de `graph` (una autodescomposición por canal)
+    o, con `gsnr.p: 1`, entera y sin matrices (S^T S = P_N)."""
     o, g, gr, n = cfg["operator"], cfg["gsnr"], cfg["graph"], cfg["data"]["size"]
     hodge = ScalarHodge(n, n, gr["neighbors"], gr["boundary"])
     if o["type"] == "sr":
@@ -317,16 +326,29 @@ def build_image_operator(cfg, device):
     if cfg["method"] == "G":
         if g["modes"] != "auto":
             raise ValueError("gsnr.modes solo se puede elegir con los operadores blur y kspace sobre campos")
-        S = ChannelNullModes(op.to(device), (n, n), channels(cfg), g["p"], gr["neighbors"], gr["boundary"],
-                             max_dense=g.get("max_pixels"))
+        if g["p"] >= 1:                              # todos los modos nulos: no hay nada que autodescomponer
+            S = FullNullModes(op.to(device), (n, n), channels(cfg), gr["neighbors"], gr["boundary"])
+        else:
+            S = ChannelNullModes(op.to(device), (n, n), channels(cfg), g["p"], gr["neighbors"], gr["boundary"],
+                                 max_dense=g.get("max_pixels"))
     return op.to(device), hodge.to(device), None if S is None else S.to(device)
 
 
-def build_filter(cfg, op, hodge, learnable=False):
-    """Filtro de Chebyshev de `cheb`: F = P_N h(T) P_N sobre el laplaciano de `hodge` o la identidad."""
+def active_modes(cfg, hodge):
+    """Cabezas de Hodge que usa el método de `cfg`: T1 no tiene la gradiente, y T2 con
+    `model.heads: auto` tampoco cuando el campo es solenoidal (Pi_g x = 0: la física apaga ese tipo)."""
+    off = cfg["method"] == "T1" or (cfg["method"] == "T2" and cfg["model"]["heads"] == "auto"
+                                    and not is_image(cfg) and cfg["data"]["kind"] == "sol")
+    return tuple(j for j in hodge.modes if not (off and j == "g"))
+
+
+def build_filter(cfg, op, hodge, learnable=False, mode=None):
+    """Filtro de Chebyshev de `cheb`: F = P_N h(T) P_N sobre el laplaciano de `hodge`, la identidad o,
+    con `cheb.laplacian: component`, la parte del laplaciano del tipo `mode`."""
     c, n = cfg["cheb"], cfg["data"]["size"]
     return chebfilter.build_filter(op, hodge, c["laplacian"], c["filter"], c["tau"], c["cutoff"], c["width"],
-                                   c["degree"], learnable, p=cfg["gsnr"]["p"], shape=(channels(cfg), n, n))
+                                   c["degree"], learnable, p=cfg["gsnr"]["p"], shape=(channels(cfg), n, n),
+                                   mode=mode)
 
 
 def build_loss(cfg, op, hodge, S=None):
@@ -371,7 +393,8 @@ def build_net(cfg, op, hodge, S=None):
     learn = cfg["cheb"]["learnable"]
     filt = build_filter(cfg, op, hodge, learn) if cfg["method"] == "GC" else None
     return build_model(cfg["method"], op, hodge, S, m["base_channel"], m["padding"], m["input"], channels(cfg),
-                       filt=filt, head_filters=head_filters(cfg, op, hodge))
+                       filt=filt, head_filters=head_filters(cfg, op, hodge),
+                       active=active_modes(cfg, hodge) if cfg["method"] == "T2" else None)
 
 
 def head_filters(cfg, op, hodge):
@@ -382,8 +405,8 @@ def head_filters(cfg, op, hodge):
     """
     if not cfg["cheb"]["heads"] or cfg["method"] not in FILTERED_HEADS:
         return None
-    active = SOLENOIDAL if cfg["method"] == "T1" else hodge.modes
-    return {j: build_filter(cfg, op, hodge, cfg["cheb"]["learnable"]) for j in active if j != "h"}
+    return {j: build_filter(cfg, op, hodge, cfg["cheb"]["learnable"], mode=j)
+            for j in active_modes(cfg, hodge) if j != "h"}
 
 
 def filter_responses(model, points=9):
@@ -532,7 +555,9 @@ def run_name(cfg):
             parts.append(cfg["gsnr"]["graph"])
     if cfg["method"] == "GC" or (cfg["cheb"]["heads"] and cfg["method"] in FILTERED_HEADS):
         parts += [("" if cfg["method"] == "GC" else "hf") + cheb_tag(cfg),
-                  *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] == "graph" else [])]
+                  *(graph_tag(cfg) if is_image(cfg) and cfg["cheb"]["laplacian"] != "identity" else [])]
+    if cfg["method"] == "T2" and cfg["model"]["heads"] == "auto" and not is_image(cfg) and cfg["data"]["kind"] == "sol":
+        parts.append("nog")                              # la física ha apagado la cabeza gradiente
     if cfg["loss"]["lam"]:
         parts.append(f"lam{cfg['loss']['lam']}")
     if cfg["loss"]["weighting"] != "fixed":
@@ -551,7 +576,7 @@ def cheb_tag(cfg):
     c = cfg["cheb"]
     cut = f"p{cfg['gsnr']['p']}" if c["cutoff"] == "auto" else c["cutoff"]         # calibrado al p de GSNR
     shape = {"heat": f"heat{c['tau']}", "step": f"step{cut}w{c['width']}", "identity": "id"}[c["filter"]]
-    return (f"cheb{shape}d{c['degree']}" + ("LI" if c["laplacian"] == "identity" else "")
+    return (f"cheb{shape}d{c['degree']}" + {"identity": "LI", "component": "Lj", "graph": ""}[c["laplacian"]]
             + ("learn" if c["learnable"] else ""))
 
 
@@ -559,8 +584,17 @@ def run_dir(cfg):
     return Path(cfg["out"]) / run_name(cfg)
 
 
+def uses_gsnr(cfg):
+    """¿Cambia `gsnr` la corrida? Solo con la S de GSNR (G) y con los filtros que se calibran a su p
+    (GC y `cheb.heads`): a TSNR y a la red de espacio nulo esas claves no les llegan."""
+    return cfg["method"] in ("G", "GC") or bool(cfg["cheb"]["heads"])
+
+
 def _same_experiment(a, b):
-    strip = lambda c: {k: v for k, v in complete_config(c).items() if k not in ("device", "out")}
+    def strip(c):
+        c = complete_config(c)
+        skip = ("device", "out") if uses_gsnr(c) else ("device", "out", "gsnr")      # p cambió de valor por defecto
+        return {k: v for k, v in c.items() if k not in skip}
     return strip(a) == strip(b)
 
 

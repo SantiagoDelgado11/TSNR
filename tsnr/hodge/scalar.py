@@ -60,3 +60,12 @@ class ScalarHodge(nn.Module):
     def laplacian(self, u):
         """L_0 u = delta_0^T delta_0 u, canal a canal."""
         return graph_laplacian(u, self.neighbors, self.boundary)
+
+    def component_laplacian(self, j, u):
+        """L_j u = Pi_j L_0 Pi_j u. Con k = 0 solo hay un tipo con laplaciano: L_c = L_0
+        (L_0 ya se anula en las constantes y da media cero) y L_h = 0."""
+        if j == "c":
+            return self.laplacian(u)
+        if j == "h":
+            return u * 0
+        raise ValueError(f"modo desconocido: {j!r} (con k = 0 solo hay {MODES})")

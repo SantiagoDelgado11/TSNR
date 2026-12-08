@@ -151,13 +151,15 @@ class GSNRChebNet(_HeadsNet):
 
 
 def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros", net_input="adjoint", channels=2,
-                filt=None, head_filters=None):
+                filt=None, head_filters=None, active=None):
     """Red del método `method` (uno de `TRAINED`, o B2, que es la red de B1).
 
     El número de cabezas es el de modos de `hodge` (tres con k = 1, dos con
     k = 0), igual en todos los métodos, y `channels` el de canales de la señal.
     `filt`: filtro de GC (por defecto, el de calor sobre el laplaciano de
     `hodge`; `train.py` pasa el escalón calibrado con el `p` de GSNR). `head_filters`: dict {modo: filtro} para las cabezas de T1 y T2.
+    `active`: cabezas de T2 que se usan (por defecto todas); las demás quedan apagadas, como la g en T1,
+    sin cambiar el número de parámetros.
     """
     modes = tuple(getattr(hodge, "modes", HEAD_MODES))
     kw = {"base_channel": base_channel, "padding_mode": padding_mode, "net_input": net_input,
@@ -173,7 +175,7 @@ def build_model(method, op, hodge, S=None, base_channel=64, padding_mode="zeros"
     if method == "T1":
         return TSNRNet(op, hodge, modes=SOLENOIDAL, filters=head_filters, **kw)
     if method == "T2":
-        return TSNRNet(op, hodge, modes=modes, filters=head_filters, **kw)
+        return TSNRNet(op, hodge, modes=modes if active is None else tuple(active), filters=head_filters, **kw)
     if method == "G":
         if S is None:
             raise ValueError("el método G necesita la matriz S (SmoothNullModes o GraphNullModes)")

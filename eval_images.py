@@ -118,7 +118,8 @@ def variant(cfg, method=None):
     if method == "GC":
         notes += ["L = I" if cfg["cheb"]["laplacian"] == "identity" else graph_note(cfg), filter_note(cfg)]
     if method in tr.FILTERED_HEADS and cfg["cheb"]["heads"]:
-        notes.append(f"filtro h_j(T) por cabeza: {filter_note(cfg)}")
+        own = cfg["cheb"]["laplacian"] == "component"      # T_j con la parte del laplaciano de cada tipo
+        notes.append(f"filtro {'h_j(T_j) propio de cada tipo' if own else 'h_j(T) por cabeza'}: {filter_note(cfg)}")
     if method not in NO_NETWORK and cfg["loss"]["weighting"] != "fixed":
         notes.append({"variance": "pesos por varianza", "uncertainty": "pesos por incertidumbre"}[cfg["loss"]["weighting"]])
     if method not in NO_NETWORK and (cfg["model"]["base_channel"] != 64 or cfg["model"]["padding"] != "zeros"):

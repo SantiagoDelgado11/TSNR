@@ -25,13 +25,16 @@ Para repetir una rejilla con otro operador o con otra red, `--extra`:
 
 Por defecto solo se entrenan los dos métodos que se comparan, GSNR (`G`, la
 línea base) y TSNR (`T2`); las variantes de la tabla completa (B1, B3, T1)
-entran con `--methods all`.
+entran con `--methods all`. `TP` no es un método sino una configuración
+(`configs/TP.yaml`, el TSNR propuesto: un filtro espectral por tipo de Hodge):
+al nombrarlo se añade, junto a cada corrida de TSNR, la misma con ese filtro.
 
 Uso:
     python experiments.py --grid forward --workers 2          # GSNR y TSNR
     python experiments.py --grid forward --dry                # solo lista las corridas
     python experiments.py --grid forward --seeds 0 1 2 3 4    # con cinco semillas
     python experiments.py --grid main --methods all           # la tabla completa (117 corridas)
+    python experiments.py --grid main --methods G T2 TP       # GSNR, TSNR y el TSNR propuesto
 """
 import argparse
 import subprocess
@@ -48,6 +51,7 @@ import train as tr
 ROOT = Path(__file__).resolve().parent
 SEEDS = (0, 1, 2)
 DEFAULT_METHODS = ("G", "T2")       # GSNR (línea base) y TSNR: lo que se compara
+PROPOSED = "TP"                     # configs/TP.yaml: las corridas de TSNR, con un filtro h_j(T_j) por tipo
 N_TRAIN = (100, 1000, None)
 KINDS = ("sol", "coupled", "indep")
 
@@ -97,12 +101,18 @@ def blur_grid(seeds=SEEDS):
 GRIDS = {"main": main_grid, "forward": forward_grid, "blur": blur_grid}
 
 
+def with_proposed(jobs):
+    """`jobs` con, detrás de cada corrida de TSNR (T2), la misma con `configs/TP.yaml`."""
+    return [job for m, o in jobs for job in ([(m, o), (PROPOSED, o)] if m == "T2" else [(m, o)])]
+
+
 def select(jobs, methods=None, limit=None):
     """Corridas de `jobs` de los métodos `methods` (todos si es None), y solo las `limit` primeras."""
     if methods:
-        unknown = sorted(set(methods) - set(tr.TRAINED))
+        known = [*tr.TRAINED, PROPOSED]
+        unknown = sorted(set(methods) - set(known))
         if unknown:
-            raise ValueError(f"métodos desconocidos: {unknown}; opciones: {list(tr.TRAINED)}")
+            raise ValueError(f"métodos desconocidos: {unknown}; opciones: {known}")
         jobs = [(m, o) for m, o in jobs if m in methods]
     return jobs[:limit]
 
@@ -169,7 +179,8 @@ if __name__ == "__main__":
                         help="Sustituciones añadidas a todas las corridas (para pruebas)")
     parser.add_argument("--limit", type=int, default=None, help="Solo las primeras N corridas (para pruebas)")
     parser.add_argument("--methods", nargs="+", default=list(DEFAULT_METHODS), metavar="MÉTODO",
-                        help="Métodos a entrenar; por defecto G T2 (GSNR y TSNR). `all` = la tabla completa")
+                        help="Métodos a entrenar; por defecto G T2 (GSNR y TSNR). `all` = la tabla completa; "
+                             "TP = el TSNR propuesto (configs/TP.yaml), en las mismas condiciones que T2")
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS), metavar="SEMILLA",
                         help="Semillas de la rejilla (por defecto 0 1 2). Las corridas ya hechas se saltan, "
                              "así que `--seeds 0 1 2 3 4` solo entrena las dos nuevas")
@@ -177,7 +188,10 @@ if __name__ == "__main__":
     if len(set(args.seeds)) != len(args.seeds):
         parser.error(f"semillas repetidas: {args.seeds}")
     methods = None if args.methods == ["all"] else args.methods
-    jobs = select([(m, [*o, *args.extra]) for m, o in GRIDS[args.grid](args.seeds)], methods, args.limit)
+    jobs = GRIDS[args.grid](args.seeds)
+    if methods and PROPOSED in methods:
+        jobs = with_proposed(jobs)
+    jobs = select([(m, [*o, *args.extra]) for m, o in jobs], methods, args.limit)
     if args.dry:
         todo = pending(jobs, args.out)
         for m, o in todo:

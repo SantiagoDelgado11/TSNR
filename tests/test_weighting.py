@@ -95,7 +95,7 @@ def test_uncertainty_weighting_learns_one_log_variance_per_component(image_setup
 
 
 def config(tmp_path, *extra, method="T2"):
-    return tr.load_config(CONFIGS / "demosaic_64.yaml", [f"method={method}", *FAST, "operator.noise_std=0.0",
+    return tr.load_config(CONFIGS / "demosaic_128.yaml", [f"method={method}", *FAST, "operator.noise_std=0.0",
                                                          f"out={tmp_path.as_posix()}", *extra])
 
 

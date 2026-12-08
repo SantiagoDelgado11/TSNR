@@ -12,7 +12,7 @@ from tsnr.metrics import count_parameters
 from tsnr.spectral.chebfilter import ChebNullFilter
 
 
-def config(tmp_path, method="T2", *extra, task="demosaic_64"):
+def config(tmp_path, method="T2", *extra, task="demosaic_128"):
     return tr.load_config(CONFIGS / f"{task}.yaml", [f"method={method}", *FAST, "operator.noise_std=0.0",
                                                      f"out={tmp_path.as_posix()}", *extra])
 
@@ -69,14 +69,14 @@ def test_learnable_gsnr_chebyshev_trains_the_filter_with_the_null_space_error(tm
 
 
 def test_run_names_tell_filtered_and_learnable_runs_apart():
-    named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "demosaic_64.yaml", list(extra)))
+    named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "demosaic_128.yaml", ["gsnr.p=0.8", *extra]))
     base = named()
     heads = named("cheb.heads=true")
     learn = named("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity")
     assert heads.endswith("_hfchebstepp0.8w0.5d20_8nn_seed0") and learn.endswith("_hfchebidd20learn_8nn_seed0")
     assert named("method=GC", "cheb.learnable=true").endswith("_chebstepp0.8w0.5d20learn_8nn_seed0")
     assert len({base, heads, learn, named("cheb.heads=true", "graph.neighbors=4")}) == 4
-    label = lambda *extra: ei.variant(tr.load_config(CONFIGS / "demosaic_64.yaml", list(extra)))
+    label = lambda *extra: ei.variant(tr.load_config(CONFIGS / "demosaic_128.yaml", ["gsnr.p=0.8", *extra]))
     assert label("cheb.heads=true", "cheb.learnable=true", "cheb.filter=identity") == \
         "TSNR (filtro h_j(T) por cabeza: h = 1, grado 20, coeficientes aprendidos)"
     assert label("method=GC") == "GSNR-Chebyshev (L₀ de 8 vecinos; escalón, p = 0.8, grado 20)"

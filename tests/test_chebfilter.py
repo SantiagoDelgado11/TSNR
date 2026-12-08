@@ -245,12 +245,12 @@ def test_gsnr_chebyshev_net(gen):
 
 
 def test_config_builds_the_filter_and_names_the_run():
-    cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16"])
+    cfg = tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "data.size=16", "gsnr.p=0.8"])
     op, hodge, S = tr.build_operator(cfg, "cpu")
     net = tr.build_net(cfg, op, hodge, S)
     assert S is None and isinstance(net, heads.GSNRChebNet) and net.filter.degree == 20 and net.filter.lmax == 12.0
     assert isinstance(tr.build_loss(cfg, op, hodge).data, FilteredLoss)
-    named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", *extra]))
+    named = lambda *extra: tr.run_name(tr.load_config(CONFIGS / "sr4_128.yaml", ["method=GC", "gsnr.p=0.8", *extra]))
     assert named() == "GC_celeba_n128_tr10000_w64_zeros_sr4_noise0.001_chebstepp0.8w0.5d20_8nn_seed0"
     ladder = [named("cheb.laplacian=identity"), named("graph.neighbors=4"), named()]    # L = I, 4 vecinos, 8 vecinos
     assert ladder[0].endswith("_chebstepp0.8w0.5d20LI_seed0") and ladder[1].endswith("_chebstepp0.8w0.5d20_seed0")

@@ -39,7 +39,7 @@ from tsnr.spectral.wiener import WienerFilter, cross_spectrum
 from train import (ROOT, build_net, build_operator, evaluate, input_matters, load_fields, measure, operator_tag,
                    pick_device, read_run_config)
 
-ORDER = ("B0", "W", "G", "GC", "B1", "B2", "B3", "T1", "T2")      # referencias, GSNR, variantes sin Hodge, TSNR
+ORDER = ("B0", "W", "G", "GC", "B1", "B2", "B3", "T1", "T2", "TP")      # referencias, GSNR, variantes sin Hodge, TSNR
 FIXED = ("B0", "W")       # sin entrenamiento: una fila por conjunto y condición de medida
 # Junto al error global (NRMSE, PSNR, SSIM, RMSE) van siempre el del espacio nulo, el del rango y el de
 # cada componente de Hodge, entera (err) y dentro del espacio nulo (nulo): docs/TSNR_como_subir_rendimiento.md, §5
@@ -53,12 +53,24 @@ HEADERS = {"nrmse": "NRMSE", "rmse": "RMSE", "nrmse_null": "NRMSE nulo", "nrmse_
            "residual": "residuo", "psnr": "PSNR (dB)", "ssim": "SSIM"}
 KIND_LABELS = {"sol": "(a) solenoidal", "coupled": "(b) mixto acoplado", "indep": "(c) mixto independiente"}
 MAIN_PAIR = ("T2", "G")                  # la comparación del informe: TSNR frente a GSNR
-PAIRS = (MAIN_PAIR, ("T1", "B2"), ("T1", "B3"), ("T2", "B1"), ("T2", "T1"), ("G", "B1"))
+# TP no es un método de `train.py`: es como salen en el informe las corridas de TSNR con un filtro
+# h_j(T_j) propio por tipo de Hodge (configs/TP.yaml), para no mezclarlas con las de TSNR.
+PROPOSED = "TP"
+PROPOSED_PAIRS = ((PROPOSED, "G"), (PROPOSED, "T2"))      # sus dos comparaciones: con GSNR y con el TSNR de hoy
+PAIRS = (MAIN_PAIR, *PROPOSED_PAIRS, ("T1", "B2"), ("T1", "B3"), ("T2", "B1"), ("T2", "T1"), ("G", "B1"))
 # Lo que se enseña por defecto: las dos referencias sin red y los dos métodos que se comparan.
-DEFAULT_METHODS = ("B0", "W", "G", "T2")
-LABELS = {"B0": "A⁺y", "W": "Wiener", "G": "GSNR", "GC": "GSNR-Chebyshev", "T2": "TSNR"}     # nombre en tablas y figuras
-PAIR_TITLE = ("TSNR − GSNR, diferencia pareada por semilla (media ± desviación). "
-              "TSNR gana si NRMSE < 0, PSNR > 0 y SSIM > 0")
+DEFAULT_METHODS = ("B0", "W", "G", "T2", "TP")
+LABELS = {"B0": "A⁺y", "W": "Wiener", "G": "GSNR", "GC": "GSNR-Chebyshev", "T2": "TSNR",
+          "TP": "TSNR propuesto"}                    # nombre en tablas y figuras
+
+
+def pair_title(pair=MAIN_PAIR):
+    a, b = (LABELS.get(m, m) for m in pair)
+    return (f"{a} − {b}, diferencia pareada por semilla (media ± desviación). "
+            f"{a} gana si NRMSE < 0, PSNR > 0 y SSIM > 0")
+
+
+PAIR_TITLE = pair_title()
 PAIR_NOTE = ("El veredicto sale del NRMSE: «mejor» solo si el intervalo de confianza del 95 % de la diferencia "
              "media (t de Student sobre las semillas) no contiene el cero. Con una semilla no hay veredicto; "
              "con tres el intervalo es ancho (2,5 desviaciones) y con cinco baja a 1,2.")
@@ -87,6 +99,13 @@ def wiener_filter(cfg, op, device, train_fields=None):
         raise ValueError("el filtro de Wiener (W) solo está definido para el desenfoque")
     x = load_fields(cfg, "train", device) if train_fields is None else train_fields.to(device)
     return WienerFilter(op, cross_spectrum(x), cfg["operator"]["noise_std"]).to(device)
+
+
+def report_method(cfg):
+    """Método con el que una corrida sale en tablas y figuras: el suyo, salvo las de TSNR con un
+    filtro propio por tipo de Hodge (`cheb.heads` con `cheb.laplacian: component`), que son `TP`."""
+    c = cfg["cheb"]
+    return PROPOSED if cfg["method"] == "T2" and c["heads"] and c["laplacian"] == "component" else cfg["method"]
 
 
 def evaluate_run(run, split="val", method=None, device="cuda", fields=None, train_fields=None):
@@ -149,7 +168,8 @@ def condition_slug(cfg):
 def collect(out, split="test", device="cuda", fields=None, train_fields=None):
     """Evalúa todas las corridas terminadas de `out` sobre `split`.
 
-    -> lista de filas {method, kind, condition, n_train, seed, run, metrics}.
+    -> lista de filas {method, kind, condition, n_train, seed, run, metrics};
+    `method` es el del informe (`report_method`).
     Los resultados se guardan en `metrics_<split>.yaml` dentro de cada corrida y
     se reutilizan, salvo que les falte alguna métrica de `NAMES` (guardados con
     una versión anterior): entonces se vuelven a calcular. `fields` y
@@ -188,7 +208,8 @@ def collect(out, split="test", device="cuda", fields=None, train_fields=None):
                 rows.append({"method": method, "kind": kind, "condition": cond, "n_train": None, "seed": None,
                              "run": None, "metrics": m})
             else:
-                rows.append({"method": method, "kind": kind, "condition": cond, "n_train": summary["n_train"],
+                shown = report_method(cfg) if method == cfg["method"] else method
+                rows.append({"method": shown, "kind": kind, "condition": cond, "n_train": summary["n_train"],
                              "seed": summary["seed"], "run": run.name, "metrics": m,
                              "best_step": summary["best_step"]})
     return rows
@@ -258,8 +279,8 @@ def paired_values(rows, metric="nrmse", pairs=PAIRS):
         if r["method"] not in FIXED:
             index[(r["kind"], r["condition"], r["n_train"], r["method"])][r["seed"]] = r["metrics"][metric]
     out = defaultdict(dict)
-    for (kind, cond, n, method), by_seed in index.items():
-        for a, b in pairs:
+    for a, b in pairs:                                   # en el orden de `pairs`, no en el de las corridas
+        for (kind, cond, n, method), by_seed in index.items():
             other = index.get((kind, cond, n, b))
             seeds = sorted(set(by_seed) & set(other or {}))
             if method == a and seeds:
@@ -364,16 +385,17 @@ def plot_curves(out, report, split_note="validación", methods=None):
     runs, slugs = defaultdict(list), {}
     for run in sorted(p for p in Path(out).iterdir() if (p / "summary.yaml").exists()):
         cfg = read_run_config(run)
-        if methods is not None and cfg["method"] not in methods:
+        if methods is not None and report_method(cfg) not in methods:
             continue
         with open(run / "history.yaml", encoding="utf-8") as f:
             history = yaml.safe_load(f)
         with open(run / "summary.yaml", encoding="utf-8") as f:
             n = yaml.safe_load(f)["n_train"]
-        runs[(cfg["data"]["kind"], condition(cfg), n, cfg["method"])].append(history)
+        runs[(cfg["data"]["kind"], condition(cfg), n, report_method(cfg))].append(history)
         slugs[condition(cfg)] = condition_slug(cfg)
     blocks = sorted({k[:2] for k in runs}, key=lambda k: (list(KIND_LABELS).index(k[0]), k[1]))
-    colors = {"B0": "gray", "W": "black", "G": "C4", "B1": "C0", "B2": "C9", "B3": "C2", "T1": "C1", "T2": "C3"}
+    colors = {"B0": "gray", "W": "black", "G": "C4", "B1": "C0", "B2": "C9", "B3": "C2", "T1": "C1", "T2": "C3", "GC": "C5",
+              PROPOSED: "C6"}
     paths = []
     for i, (kind, cond) in enumerate(blocks):
         sizes = sorted({k[2] for k in runs if k[:2] == (kind, cond)})
@@ -456,7 +478,7 @@ def plot_examples(out, report, split="test", device="cuda", count=3, fields=None
     for run in sorted(p for p in Path(out).iterdir() if (p / "summary.yaml").exists()):
         cfg = read_run_config(run)
         if (cfg["data"]["n_train"], cfg["train"]["seed"]) == (None, 0):
-            chosen[(cfg["data"]["kind"], condition_slug(cfg))][cfg["method"]] = run
+            chosen[(cfg["data"]["kind"], condition_slug(cfg))][report_method(cfg)] = run
             labels[condition_slug(cfg)] = condition(cfg)
     paths = []
     for kind in KIND_LABELS:
@@ -488,8 +510,9 @@ def plot_examples(out, report, split="test", device="cuda", count=3, fields=None
                     if cfg["operator"]["type"] == "blur":
                         recs[LABELS[method]] = wiener_filter(cfg, op, device, (train_fields or {}).get(kind))(y)
                 elif WEIGHTS_FROM.get(method, method) in runs:
-                    _, model, op_m, _ = load_run(runs[WEIGHTS_FROM.get(method, method)], device)
-                    recs[LABELS.get(method, method)] = reconstruct(method, model, op_m, y)
+                    cfg_m, model, op_m, _ = load_run(runs[WEIGHTS_FROM.get(method, method)], device)
+                    trained = cfg_m["method"] if method == PROPOSED else method      # TP se entrena como T2
+                    recs[LABELS.get(method, method)] = reconstruct(trained, model, op_m, y)
             tag = "" if len(labels) == 1 else f"_{slug}"
             note = f"{labels[slug]}\n({split}, todas las muestras de entrenamiento, semilla 0)"
 
@@ -581,6 +604,16 @@ def pair_table(rows, pair=MAIN_PAIR, metrics=None):
     return "\n".join(lines) + "\n"
 
 
+def proposed_tables(rows):
+    """Las comparaciones pareadas del TSNR propuesto, con GSNR y con el TSNR de hoy ("" si no hay corridas)."""
+    text = ""
+    for pair in PROPOSED_PAIRS:
+        table = pair_table(rows, pair)
+        if table:
+            text += f"\n# {pair_title(pair)}\n\n{table}"
+    return text
+
+
 def write_report(out, report, split="test", device="cuda", figures=True, name="tabla", fields=None,
                  train_fields=None, methods=DEFAULT_METHODS):
     """Evalúa todo y escribe la tabla (Markdown y YAML), las curvas y los ejemplos."""
@@ -590,9 +623,11 @@ def write_report(out, report, split="test", device="cuda", figures=True, name="t
     table, diffs = aggregate(rows), paired_differences(rows)
     text = markdown_tables(table, diffs, split) + "".join(
         f"\n# Resumen de {HEADERS[m]}\n\n{summary_table(table, m)}" for m in SUMMARIES)
-    versus = pair_table(rows)
+    versus, proposed = pair_table(rows), proposed_tables(rows)
     if versus:
-        text += f"\n# {PAIR_TITLE}\n\n{versus}\n{PAIR_NOTE}\n"
+        text += f"\n# {PAIR_TITLE}\n\n{versus}"
+    if versus or proposed:
+        text += f"{proposed}\n{PAIR_NOTE}\n"
     (report / f"{name}_{split}.md").write_text(text, encoding="utf-8", newline="\n")
     with open(report / f"{name}_{split}.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(rows, f, sort_keys=False, allow_unicode=True)
@@ -618,7 +653,8 @@ if __name__ == "__main__":
     parser.add_argument("--no_figures", action="store_true")
     parser.add_argument("--methods", nargs="*", default=list(DEFAULT_METHODS), metavar="MÉTODO",
                         help=f"Métodos del informe ({' '.join(ORDER)}), o `all`; por defecto, "
-                             f"{' '.join(DEFAULT_METHODS)}: GSNR frente a TSNR y las referencias sin red")
+                             f"{' '.join(DEFAULT_METHODS)}: GSNR, TSNR, el TSNR propuesto (TP: las corridas de "
+                             f"configs/TP.yaml) y las referencias sin red")
     args = parser.parse_args()
     assert set(SHOWN) <= set(NAMES)
     if args.run:
@@ -636,4 +672,10 @@ if __name__ == "__main__":
             print(f"===== {HEADERS[m]} ({better}) =====\n\n{summary_table(table, m)}")
         if versus:
             print(f"===== {PAIR_TITLE} =====\n\n{versus}\n{PAIR_NOTE}\n")
+        # las métricas ya están guardadas en cada corrida: esto solo las vuelve a leer
+        rows = [r for r in collect(args.out, args.split, args.device) if r["method"] in chosen]
+        for pair in PROPOSED_PAIRS:
+            extra = pair_table(rows, pair)
+            if extra:
+                print(f"===== {pair_title(pair)} =====\n\n{extra}")
         print("archivos:\n  " + "\n  ".join(str(f) for f in files))

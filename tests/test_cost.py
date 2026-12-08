@@ -16,14 +16,14 @@ def images(count, seed):
     return toy_images(count, seed, 16).float() / 255
 
 
-def build(method, *extra, task="demosaic_64"):
+def build(method, *extra, task="demosaic_128"):
     cfg = tr.load_config(CONFIGS / f"{task}.yaml", [f"method={method}", *FAST, *extra])
     op, hodge, S = tr.build_operator(cfg, torch.device("cpu"))
     return cfg, tr.build_net(cfg, op, hodge, S).eval(), op, hodge
 
 
 def train(tmp_path, method, *extra):
-    cfg = tr.load_config(CONFIGS / "demosaic_64.yaml", [f"method={method}", *FAST, f"out={tmp_path.as_posix()}", *extra])
+    cfg = tr.load_config(CONFIGS / "demosaic_128.yaml", [f"method={method}", *FAST, f"out={tmp_path.as_posix()}", *extra])
     tr.fit(cfg, {"train": toy_images(96, 1, 16), "val": toy_images(32, 2, 16)})
     return tr.run_dir(cfg)
 

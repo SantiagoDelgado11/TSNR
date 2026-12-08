@@ -37,7 +37,7 @@ def test_load_config_inherits_and_overrides():
     base = tr.load_config()
     assert base["method"] == "T2" and base["train"]["steps"] == 10000 and base["train"]["batch_size"] == 32
     # modelo directo y red de GSNR: super-resolución x4, UNetLeon(C=64) con ceros y entrada A^T y, Adam 1e-3
-    assert base["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint"}
+    assert base["model"] == {"base_channel": 64, "padding": "zeros", "input": "adjoint", "heads": "all"}
     o = base["operator"]
     assert (o["type"], o["factor"], o["sr_mode"], o["noise_std"]) == ("sr", 4, "average", 0.0)
     assert (o["sigma"], o["rcond"], o["cs_ratio"], o["fraction"]) == (1.0, 0.05, 0.1, 0.25)
@@ -397,6 +397,13 @@ def test_resume_skips_finished_runs_and_checks_the_config(tmp_path, capsys, monk
     assert "ya terminada" in capsys.readouterr().out
     with pytest.raises(ValueError):                       # misma carpeta, otra configuración
         tr.fit(config(tmp_path, "B1", "train.lr=0.5"), toy(), resume=True)
+    # el p de GSNR no le llega a esta red: una corrida hecha con otro p sigue siendo la misma
+    assert tr.fit(config(tmp_path, "B1", "gsnr.p=1.0"), toy(), resume=True) == history
+    t2, same = tr.load_config(None, ["gsnr.p=0.8"]), tr.load_config(None, ["gsnr.p=1.0"])
+    assert tr._same_experiment(t2, same) and tr.run_name(t2) == tr.run_name(same)
+    for extra in (["method=G"], ["method=GC"], ["cheb.heads=true"]):       # a estas sí: S o el corte del filtro
+        assert not tr._same_experiment(tr.load_config(None, [*extra, "gsnr.p=0.8"]),
+                                       tr.load_config(None, [*extra, "gsnr.p=1.0"]))
 
 
 def test_progress_bar_counts_steps_and_resumes_where_it_stopped(tmp_path, monkeypatch, capsys):

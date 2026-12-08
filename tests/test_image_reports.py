@@ -10,7 +10,7 @@ import train as tr
 from test_celeba import CONFIGS, FAST, toy_images
 from tsnr.metrics import IMAGE_NAMES
 
-TASK = "demosaic_64"
+TASK = "demosaic_128"
 
 
 def fields(n=16):
@@ -122,19 +122,19 @@ def test_evaluate_run_matches_validation(tmp_path):
 def test_task_and_variant_labels():
     label = lambda task, *extra: ei.task(tr.load_config(CONFIGS / f"{task}.yaml", list(extra)))
     assert label("sr4_128") == "super-resolución ×4 · 128 × 128 · ruido σ = 0.001"
-    assert label("blur_64", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.05 · 64 × 64"
-    assert label("cs_64").startswith("Hadamard 10% · 64 × 64")
-    name = lambda *extra: ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", list(extra)))
+    assert label("blur_128", "operator.noise_std=0") == "desenfoque gaussiano σ=1, corte 0.05 · 128 × 128"
+    assert label("cs_128").startswith("Hadamard 20% · 128 × 128")
+    name = lambda *extra: ei.variant(tr.load_config(CONFIGS / "cs_128.yaml", list(extra)))
     assert name() == "TSNR" and name("method=B1") == "Red de espacio nulo"
-    assert name("method=G") == "GSNR (L₀ de 8 vecinos; p = 0.8)"
-    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml", ["method=G"]), "TOPG") == "Techo de GSNR (L₀ de 8 vecinos; p = 0.8)"
-    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml"), "TOP") == "Techo de la ec. 2"
+    assert name("method=G") == "GSNR (L₀ de 8 vecinos; p = 1)"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_128.yaml", ["method=G"]), "TOPG") == "Techo de GSNR (L₀ de 8 vecinos; p = 1)"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_128.yaml"), "TOP") == "Techo de la ec. 2"
     assert name("method=G", "graph.neighbors=8", "gsnr.p=0.3") == "GSNR (L₀ de 8 vecinos; p = 0.3)"
-    assert ei.variant(tr.load_config(CONFIGS / "cs_64.yaml"), "B0") == "A⁺y"
+    assert ei.variant(tr.load_config(CONFIGS / "cs_128.yaml"), "B0") == "A⁺y"
 
 
 def test_few_data_grid_uses_nested_subsets_and_the_same_steps():
-    config = CONFIGS / "cs_64.yaml"
+    config = CONFIGS / "cs_128.yaml"
     jobs = fd.jobs(config, ("G", "T2"), fd.SIZES, (0, 1))
     assert fd.SIZES == (500, 1000, 2000, 5000, 10000) and len(jobs) == 2 * 5 * 2
     cfgs = [tr.load_config(config, j) for j in jobs]

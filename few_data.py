@@ -24,8 +24,8 @@ banco de pruebas del protocolo, que es el mismo que se usará con k=1.
 
 Uso:
     python few_data.py --config configs/celeba/sr4_128.yaml --methods T2 GC
-    python few_data.py --config configs/celeba/cs_64.yaml --methods T2 G --seeds 0 1 2
-    python few_data.py --config configs/celeba/cs_64.yaml --dry          # solo lista las corridas
+    python few_data.py --config configs/celeba/cs_128.yaml --methods T2 G --seeds 0 1 2 --set gsnr.max_pixels=16384
+    python few_data.py --config configs/celeba/cs_128.yaml --dry          # solo lista las corridas
 """
 import argparse
 import subprocess
@@ -157,7 +157,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Curva de pocos datos sobre CelebA.")
     parser.add_argument("--config", type=str, required=True, help="YAML de la tarea, p. ej. configs/celeba/sr4_128.yaml")
     parser.add_argument("--methods", nargs="+", default=list(DEFAULT_METHODS), metavar="MÉTODO",
-                        help="T2 (TSNR), G (GSNR, S densa; hasta 64 x 64), GC (GSNR-Chebyshev), B1")
+                        help="T2 (TSNR), G (GSNR, S densa; a 128 x 128 pide gsnr.max_pixels=16384), GC (GSNR-Chebyshev), B1")
     parser.add_argument("--sizes", nargs="+", type=int, default=list(SIZES), metavar="N")
     parser.add_argument("--seeds", nargs="+", type=int, default=[0], metavar="SEMILLA")
     parser.add_argument("--set", nargs="*", default=[], metavar="CLAVE=VALOR", dest="extra",
